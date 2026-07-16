@@ -50,6 +50,15 @@ done
 KVM_ARGS=()
 [[ -e /dev/kvm ]] && KVM_ARGS=(--device /dev/kvm)
 
+# Forward workload-tuning vars into the guest. Host env does NOT cross the
+# docker -> vng -> guest boundary on its own, so pass any that are set as
+# explicit VAR=val prefixes to the guest command (guest-run.sh + the
+# workload inherit them). e.g. CHURN=0 NSUBVOL=200 bash run-vm-trace.sh ...
+FWD=()
+for v in CHURN NSUBVOL PREFILL_SECS BPFTRACE_PERF_RB_PAGES; do
+    [[ -n "${!v:-}" ]] && FWD+=("$v=${!v}")
+done
+
 exec docker run --rm "${KVM_ARGS[@]}" \
     -v "$REPO_DIR":/repo \
     -v "$KSRC":/work/kernel:ro \
@@ -62,4 +71,4 @@ exec docker run --rm "${KVM_ARGS[@]}" \
         --user root \
         --verbose \
         "${DISK_ARGS[@]}" \
-        -- bash /repo/qemu/guest-run.sh "$SUBSYSTEM" "$DURATION" "$EDITION"
+        -- env "${FWD[@]}" bash /repo/qemu/guest-run.sh "$SUBSYSTEM" "$DURATION" "$EDITION"

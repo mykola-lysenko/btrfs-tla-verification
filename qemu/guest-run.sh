@@ -89,6 +89,18 @@ fi
 bash "$REPO/workloads/run_trace_check.sh" "$SUBSYSTEM" "$MNT" "$DURATION"
 RC=$?
 
+# Persist the kernel log: on a debug/KASAN kernel the interesting output
+# (KASAN use-after-free reports, lockdep splats, BTRFS asserts) goes to the
+# console and scrolls past — save it next to the newest results dir so it
+# survives regardless of how much console follows.
+LATEST="$(ls -dt "$REPO/workloads/results/${SUBSYSTEM}"_* 2>/dev/null | head -1)"
+if [ -n "$LATEST" ]; then
+    dmesg > "$LATEST/dmesg.txt" 2>/dev/null || true
+    chmod 644 "$LATEST/dmesg.txt" 2>/dev/null || true
+    KASAN=$(grep -c 'KASAN' "$LATEST/dmesg.txt" 2>/dev/null || echo 0)
+    echo "[guest] saved dmesg ($KASAN KASAN lines) to $LATEST/dmesg.txt"
+fi
+
 umount "$MNT" || true
 sync
 echo "[guest] done, harness rc=$RC"

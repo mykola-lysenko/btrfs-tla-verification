@@ -40,7 +40,12 @@ set -uo pipefail
 MOUNT="${1:?Usage: $0 <mount> [duration_secs]}"
 DURATION="${2:-120}"
 WORKDIR="$MOUNT/qgroup_race"
-NSUBVOL="${NSUBVOL:-24}"
+# Many subvolumes => many qgroups => a long qgroup_rescan_zero_tracking
+# rb-tree walk. That WIDENS the CVE-2025-39759 UAF window: the more nodes
+# the scan holds pointers to, the likelier btrfs_free_qgroup_config's kfree
+# lands on a node the scan still touches (and, on a KASAN kernel, one that
+# is still poisoned rather than already reallocated). Override with NSUBVOL.
+NSUBVOL="${NSUBVOL:-200}"
 PREFILL_SECS="${PREFILL_SECS:-$((DURATION / 4))}"
 
 PIDS=()
@@ -82,7 +87,16 @@ echo "[qgroup-race] populated ~$((n * 32)) files"
 # -----------------------------------------------------------------------
 # Phase 2: background metadata churn — keeps transactions dirty so every
 # commit (including the rescan's) has real work, holding the window open.
+#
+# CHURN is a trade-off. It widens the commit window (helps wait_vs_commit),
+# but on a KASAN kernel its kmalloc-256 traffic flushes the quarantine, so a
+# freed btrfs_qgroup is REALLOCATED (garbage -> reservation-underflow WARN)
+# before the racing scan touches it, instead of staying poisoned (-> a clean
+# use-after-free report). Set CHURN=0 for KASAN UAF hunting: minimal slab
+# traffic keeps freed qgroups poisoned long enough for KASAN to catch the
+# free-vs-zero_tracking deref. Default keeps churn for wall-clock witnessing.
 # -----------------------------------------------------------------------
+CHURN="${CHURN:-4}"
 churn() {
     local sv c=0
     while true; do
@@ -93,9 +107,10 @@ churn() {
         [ $((c % 20)) -eq 0 ] && sync
     done
 }
-for _ in 1 2 3 4; do churn & PIDS+=($!); done
+i=0; while [ "$i" -lt "$CHURN" ]; do churn & PIDS+=($!); i=$((i + 1)); done
 
-# snapshots force qgroup inheritance ops during the window
+# snapshots force qgroup inheritance ops during the window (churn-like slab
+# traffic, so also gated off when CHURN=0)
 snapper() {
     local k=0
     while true; do
@@ -104,7 +119,7 @@ snapper() {
         k=$((k + 1))
     done
 }
-snapper & PIDS+=($!)
+[ "$CHURN" -gt 0 ] && { snapper & PIDS+=($!); }
 
 # -----------------------------------------------------------------------
 # Phase 3: the race — independent concurrent loops. enable/disable serialize

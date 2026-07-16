@@ -132,6 +132,33 @@ give independent signal on the same bug classes the TLA+ models target:
 KASAN is intentionally off by default (it distorts timing and slows the race
 windows); add `CONFIG_KASAN=y` to `kernel.config` for a UAF-hunting build.
 
+### CVE-2025-39759 KASAN reproduction (pre-fix revert)
+
+To turn the qgroup race from a wall-clock window into a loud use-after-free
+report:
+
+```bash
+# 1. Apply the pre-fix revert of btrfs_free_qgroup_config (unlocked free loop)
+#    in the shared source tree — look for the "PRE-FIX REVERT" marker in
+#    fs/btrfs/qgroup.c. (Already applied in ~/qemu-btrfs/btrfs-devel-for-next.)
+# 2. Build the out-of-tree KASAN kernel (leaves the in-tree bzImage intact):
+bash qemu/build-prefix-kasan.sh ~/qemu-btrfs/btrfs-devel-for-next
+#    -> ~/qemu-btrfs/build-prefix-kasan/arch/x86/boot/bzImage
+# 3. Run the hammer against it. Point KSRC at the out-of-tree build dir (the
+#    run script boots $KSRC/arch/x86/boot/bzImage), and set CHURN=0 so the
+#    freed qgroup stays KASAN-poisoned instead of being reallocated with
+#    garbage (which would surface as a qgroup_rsv_release underflow WARN
+#    rather than a clean UAF report):
+KSRC=~/qemu-btrfs/build-prefix-kasan CHURN=0 NSUBVOL=200 \
+    bash qemu/run-vm-trace.sh qgroup-race 240 kprobe
+```
+
+The KASAN report (and any lockdep/BTRFS splats) lands in
+`workloads/results/qgroup-race_<TS>/dmesg.txt`; `guest-run.sh` prints the KASAN
+line count when it saves it. A non-KASAN in-tree build of the same reverted
+source witnesses the window as a `qgroup_rsv_release` WARN instead (the realloc
+path) — see the Jul 12 runs.
+
 ## Env knobs for run-vm-trace.sh
 
 | Var | Default | Meaning |
