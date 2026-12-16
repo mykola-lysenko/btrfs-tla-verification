@@ -1,0 +1,86 @@
+{
+ "name": "qgroup",
+ "summary": "Quota enable / disable / rescan / unmount lifecycle. CVE-2025-39759 (free loop vs rescan iteration) emerges from the pre-fix config; the 7.4 stuck-RESCAN-flag regression from the stuckflag config.",
+ "model": "BtrfsQgroupLifecycle",
+ "trace_spec": "BtrfsQgroupTrace",
+ "trace_cfg": "BtrfsQgroupTrace.cfg",
+ "kernel_files": ["fs/btrfs/qgroup.c", "fs/btrfs/ioctl.c", "fs/btrfs/disk-io.c"],
+ "kprobe_script": "tracing/bpftrace/btrfs_qgroup.bt",
+ "workload": "workloads/qgroup/workload.sh",
+
+ "trace": {
+  "observable": [
+   "QuotaEnable_Enter", "QuotaEnable_Done",
+   "QuotaDisable_Enter", "QuotaDisable_Done",
+   "QgroupRescan_Enter", "QgroupRescan_Done",
+   "RescanZeroTracking_Enter", "RescanZeroTracking_Done",
+   "WaitRescanCompletion_Enter", "WaitRescanCompletion_Done",
+   "FreeQgroupConfig_Enter", "FreeQgroupConfig_Done",
+   "RescanWorker_Enter", "RescanWorker_Done",
+   "CleanDeletedSnapshot_Enter", "CleanDeletedSnapshot_Done"
+  ],
+  "fixed_tasks": {
+   "worker": ["RescanWorker_Enter", "RescanWorker_Done"],
+   "cleaner": ["CleanDeletedSnapshot_Enter", "CleanDeletedSnapshot_Done"]
+  },
+  "group_by": "fs",
+  "group_active_actions": ["QuotaEnable_Enter", "QuotaDisable_Enter", "QgroupRescan_Enter"],
+  "kernel_constants": [
+   {"name": "TraceRejectRescanBit", "true_since": "7.4",
+    "why": "27a895d6ec8d (v7.4-rc1): qgroup_rescan_init honors REJECT_RESCAN and btrfs_quota_enable no longer overwrites qgroup_flags"}
+  ]
+ },
+
+ "mutation": {
+  "per_op": 6,
+  "causal_pairs": [
+   {"cause": "RescanZeroTracking_Enter", "effect": "RescanWorker_Enter"}
+  ]
+ },
+
+ "configs": [
+  {"cfg": "BtrfsQgroupLifecycle_buggy.cfg", "expect": {"violates": "NoUAF"}},
+  {"cfg": "BtrfsQgroupLifecycle_buggy.cfg", "constants": {"RejectRescanBit": "FALSE"},
+   "expect": {"violates": "NoUAF"}},
+  {"cfg": "BtrfsQgroupLifecycle_fixed.cfg", "expect": {"clean": true, "distinct_states": 12586}},
+  {"cfg": "BtrfsQgroupLifecycle_fixed.cfg", "constants": {"RejectRescanBit": "FALSE"},
+   "expect": {"clean": true, "distinct_states": 117452}},
+  {"cfg": "BtrfsQgroupLifecycle_workerrace.cfg", "expect": {"violates": "NoWorkerRaceWithFree"}},
+  {"cfg": "BtrfsQgroupLifecycle_workerrace.cfg", "constants": {"RejectRescanBit": "FALSE"},
+   "expect": {"violates": "NoWorkerRaceWithFree"}},
+  {"cfg": "BtrfsQgroupLifecycle_workerrace.cfg", "constants": {"FixFreeHoldsQgroupLock": "TRUE"},
+   "expect": {"clean": true}},
+  {"cfg": "BtrfsQgroupLifecycle_stuckflag.cfg", "expect": {"violates": "NoStuckRescanFlag"}},
+  {"cfg": "BtrfsQgroupLifecycle_stuckflag.cfg", "constants": {"RejectRescanBit": "FALSE"},
+   "expect": {"clean": true}}
+ ],
+
+ "golden_traces": [
+  {"name": "7.1-workload", "path": "traces/golden/qgroup/7.1-workload/trace.jsonl.gz",
+   "kernel": "7.1", "events": 1422, "mutation": true,
+   "sha256": "ab1b277fe280ffca17cac1e41684777a8d87a0ac809faf7e33fa7f78db153bcc"},
+  {"name": "7.4-workload", "path": "traces/golden/qgroup/7.4-workload/trace.jsonl.gz",
+   "kernel": "7.4", "events": 2422, "mutation": true,
+   "sha256": "8d624aafcecdfcd6d2e09e8698374cd5af8d6ae30d563f7c51ac57611077f036"},
+  {"name": "7.1-xfstests-btrfs-022", "path": "traces/golden/qgroup/7.1-xfstests-btrfs-022/trace.jsonl.gz",
+   "kernel": "7.1", "events": 42,
+   "sha256": "b7d02e7b2e285a1fe817d0b5a8af679e300f02dd0ebf153c9fcee87d4ba61f5d"}
+ ],
+
+ "coverage": {
+  "non_actions": ["Worker", "Tasks", "NoTask", "vars", "UserPCs", "WorkerPCs", "TypeOK",
+                  "Init", "Observable", "Internal", "ObservableNames", "Next", "Spec", "NoUAF"],
+  "unexercised": {
+   "D_WaitBlocked": "Disable finding the rescan worker mid-scan. No golden trace has it: the workload's scans finish before the next disable arrives. Reproduced on a 7.4-rc6 kernel by workloads/qgroup-stuck-rescan (dmesg 'qgroup scan paused'), but that run was not traced; a traced run of it would retire this waiver."
+  },
+  "derived": [
+   {"label": "E_Check early-exit (quota already on)", "a": "E_Check", "b": "E_Create"},
+   {"label": "E_RescanInit -EINPROGRESS", "a": "E_RescanInit", "b": "E_ZTEnter"},
+   {"label": "R_Init early-exit (-EINPROGRESS etc.)", "a": "R_Init", "b": "R_Commit"},
+   {"label": "D_Check early-exit (quota already off)", "a": "D_Check", "b": "D_ClearEnabled"},
+   {"label": "D_WaitRead saw rescanRunning = TRUE", "a": "D_WaitBlocked"},
+   {"label": "D_WaitRead saw rescanRunning = FALSE", "a": "D_WaitRead", "b": "D_WaitBlocked",
+    "note": "CVE hole precondition"}
+  ]
+ }
+}
