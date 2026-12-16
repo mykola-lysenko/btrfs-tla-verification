@@ -66,6 +66,12 @@ case "$SUBSYSTEM" in
         mkfs.btrfs -f -n 4096 -m single -d single "${DISKS[@]}" >/dev/null
         DEV="${DISKS[0]}"
         ;;
+    qgroup-stuck-rescan)
+        # As in workloads/qgroup-stuck-rescan/repro.sh: small nodes, so the
+        # rescan has enough leaves to still be running when disable arrives.
+        mkfs.btrfs -f -n 4096 "${DISKS[0]}" >/dev/null
+        DEV="${DISKS[0]}"
+        ;;
     *)
         mkfs.btrfs -f "${DISKS[0]}" >/dev/null
         DEV="${DISKS[0]}"

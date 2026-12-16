@@ -71,10 +71,12 @@ because it locks the tree, not one caller.
 | `7.1-workload` | 7.1-rc7 | 1,422 | 42 |
 | `7.4-workload` | 7.4-rc6 | 2,422 | 44 |
 | `7.1-xfstests-btrfs-022` | 7.1-rc7 | 42 | 40 |
+| `7.4-stuck-rescan` | 7.4-rc6 | 38 | 46 |
 
-All three are accepted. Together they exercise 56 of 57 actions. The one
-they miss, `D_WaitBlocked`, is a disable that finds the worker in the
-middle of a scan; the manifest records it as a stated gap.
+All four are accepted. Together they exercise all 57 actions. The first
+three miss `D_WaitBlocked`, a disable that finds the worker in the middle
+of a scan; the fourth is a traced run of the regression's reproducer and
+has it.
 
 Outside the golden set: in July 2026 a full xfstests `-g qgroup` run (36
 tests) was replayed, one filesystem instance at a time, and all 51
@@ -82,7 +84,7 @@ quota-active instances were accepted by the model as it was then. Against
 the current model only the largest instance (820 events) has been replayed
 again; it is accepted.
 
-Getting there took eleven corrections to the model or the tracer, each
+Getting there took twelve corrections to the model, the tracer or the replay spec, each
 caused by a divergence. They are listed in the subsystem README. Examples:
 the worker starts before the ioctl that queued it returns; a function that
 is inlined into its same-file caller fires no kprobe there; unmount calls
@@ -91,10 +93,11 @@ call site.
 
 ### Illegal traces are rejected
 
-For each of the two workload traces, 24 mutants were generated: same-task
-events swapped, an entry dropped, an exit duplicated, a worker start moved
-before the event that queues it. All 48 are rejected. The two unmutated
-prefixes of each trace, run as controls, are accepted.
+For each of the two workload traces 24 mutants were generated, and 19 for
+the reproducer trace: same-task events swapped, an entry dropped, an exit
+duplicated, a worker start moved before the event that queues it. All 67
+are rejected. The two unmutated prefixes of each trace, run as controls,
+are accepted.
 
 ### The race window was entered in a real kernel
 
@@ -157,11 +160,9 @@ Evidence, upstream state and an unsent draft reply are in
   bound how loose it can be, for the orderings and paths that were tried.
 - **Actions are atomic critical sections.** A bug inside one is invisible.
 - **The replay reduction is hand-written.** Unobserved steps are pinned to
-  the task of the next event, plus two named cross-task handoffs. A hidden
+  the task of the next event, plus three named cross-task handoffs. A hidden
   dependency outside those shows up as a divergence, not as a wrong
   acceptance, but heavily concurrent traces cannot be replayed at all.
-- **`D_WaitBlocked` is in no golden trace**, although it is the path the
-  7.4 regression takes. A traced run of the reproducer would close this.
 - **The gate checks consistency, not correspondence.** Whether an action
   matches the kernel code it cites needs a reader.
 
