@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# qemu/run-vm-trace.sh — boot the btrfs kernel under QEMU/KVM (inside docker)
+# qemu/run-vm-trace.sh — boot the btrfs kernel under QEMU/KVM (inside box.sh)
 # and run one subsystem's workload + bpftrace + checker in the guest.
 #
-# The container rootfs (bpftrace, btrfs-progs, python3) becomes the guest
+# The box rootfs (bpftrace, btrfs-progs, python3) becomes the guest
 # userspace via virtme-ng's 9p root. The repo is bind-mounted at /repo, so
 # traces and reports written by the harness land in workloads/results/ on
 # the host.
@@ -13,11 +13,12 @@
 #              scripts; action names match the Python checkers)
 #
 # Env overrides:
-#   KSRC   — kernel source dir (default ~/qemu-btrfs/btrfs-devel-for-next)
+#   KSRC   — kernel build dir holding arch/x86/boot/bzImage
+#            (default ~/qemu-btrfs/build-debug)
 #   CPUS   — guest vCPUs (default 8)
 #   MEM    — guest RAM  (default 4G)
 #   NDISKS — number of 4G scratch virtio disks (default 4)
-#   IMAGE  — docker image (default btrfs-trace:latest)
+#   ROOTFS — userspace dir (default ~/qemu-btrfs/rootfs, see build-rootfs.sh)
 set -euo pipefail
 
 SUBSYSTEM="${1:?Usage: $0 <subsystem> [duration_secs] [tp|kprobe]}"
@@ -26,13 +27,12 @@ EDITION="${3:-tp}"
 
 QEMU_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$QEMU_DIR")"
-KSRC="${KSRC:-$HOME/qemu-btrfs/btrfs-devel-for-next}"
+KSRC="${KSRC:-$HOME/qemu-btrfs/build-debug}"
 CPUS="${CPUS:-8}"
 # Note: the harness buffers the live trace in /dev/shm (= MEM/2), so large
 # traces need headroom — lock-heavy subsystems produce ~1 GB/min.
 MEM="${MEM:-8G}"
 NDISKS="${NDISKS:-4}"
-IMAGE="${IMAGE:-btrfs-trace:latest}"
 BZIMAGE="$KSRC/arch/x86/boot/bzImage"
 SCRATCH="${SCRATCH:-$HOME/qemu-btrfs/scratch}"
 
@@ -47,11 +47,8 @@ for i in $(seq 1 "$NDISKS"); do
     DISK_ARGS+=(--disk "/scratch/disk$i.img")
 done
 
-KVM_ARGS=()
-[[ -e /dev/kvm ]] && KVM_ARGS=(--device /dev/kvm)
-
 # Forward workload-tuning vars into the guest. Host env does NOT cross the
-# docker -> vng -> guest boundary on its own, so pass any that are set as
+# box -> vng -> guest boundary on its own, so pass any that are set as
 # explicit VAR=val prefixes to the guest command (guest-run.sh + the
 # workload inherit them). e.g. CHURN=0 NSUBVOL=200 bash run-vm-trace.sh ...
 FWD=()
@@ -59,12 +56,11 @@ for v in CHURN NSUBVOL PREFILL_SECS BPFTRACE_PERF_RB_PAGES; do
     [[ -n "${!v:-}" ]] && FWD+=("$v=${!v}")
 done
 
-exec docker run --rm "${KVM_ARGS[@]}" \
+exec bash "$QEMU_DIR/box.sh" \
     -v "$REPO_DIR":/repo \
     -v "$KSRC":/work/kernel:ro \
     -v "$SCRATCH":/scratch \
-    -w /repo \
-    "$IMAGE" \
+    -w /repo --pty -- \
     vng --run /work/kernel/arch/x86/boot/bzImage \
         --cpus "$CPUS" --memory "$MEM" \
         --force-9p --rw \

@@ -4,16 +4,19 @@ Runs the bpftrace tracing kit against an **upstream btrfs kernel** booted under
 QEMU/KVM, turning the TLA+ models' invariants into a runtime oracle for real
 kernel executions.
 
-Everything runs rootless on the host: Docker provides root + `/dev/kvm` access,
+Everything runs rootless on the host, with no docker and no daemon:
+`build-rootfs.sh` unpacks an Ubuntu 26.04 userspace into a plain directory,
+`box.sh` enters it with bubblewrap (the caller needs `/dev/kvm` access, i.e.
+membership in the `kvm` group),
 [virtme-ng](https://github.com/arighi/virtme-ng) boots the freshly built kernel
-with the container's rootfs shared over 9p (so `bpftrace`, `btrfs-progs`, and
-`python3` inside the container are the guest userspace), and the repo is
-bind-mounted at `/repo` so traces land in `workloads/results/` on the host.
+with that rootfs shared over 9p (so its `bpftrace`, `btrfs-progs`, and
+`python3` are the guest userspace), and the repo is bind-mounted at `/repo`
+so traces land in `workloads/results/` on the host, owned by the caller.
 
 ```
-host (no root) ── docker (--device /dev/kvm) ── qemu/KVM guest
+host (no root) ── box.sh (bwrap, /dev/kvm) ──── qemu/KVM guest
                     │                              │
-                    │  container rootfs ── 9p ──── /  (bpftrace, btrfs-progs)
+                    │  ~/qemu-btrfs/rootfs ─ 9p ── /  (bpftrace, btrfs-progs)
                     │  this repo        ── 9p ──── /repo
                     │  sparse raw files ─ virtio ─ /dev/vd[a-d]  (scratch btrfs)
                     └────────────────────────────  guest runs:
@@ -23,14 +26,17 @@ host (no root) ── docker (--device /dev/kvm) ── qemu/KVM guest
 ## Quick Start
 
 ```bash
-# 1. Build the docker image (kernel toolchain + qemu + virtme-ng + bpftrace)
-docker build -t btrfs-trace:latest qemu/
+# 1. Build the rootfs (kernel toolchain + qemu + virtme-ng + bpftrace +
+#    Java + xfstests) into ~/qemu-btrfs/rootfs. Needs bubblewrap on the host.
+bash qemu/build-rootfs.sh
 
-# 2. Get a kernel tree (any upstream tree; btrfs-devel for-next recommended)
-#    e.g. tar xzf linux-btrfs-for-next.tar.gz -C ~/qemu-btrfs/
+# 2. Get a kernel tree (any upstream git tree; btrfs-devel for-next recommended)
+git clone --single-branch --branch for-next \
+    https://github.com/kdave/btrfs-devel ~/qemu-btrfs/btrfs-devel
 
-# 3. Build the kernel (defconfig + kvm_guest.config + qemu/kernel.config)
-bash qemu/build-kernel.sh ~/qemu-btrfs/btrfs-devel-for-next
+# 3. Build the kernel out of tree (defconfig + kvm_guest.config +
+#    qemu/kernel.config) into ~/qemu-btrfs/build-debug
+bash qemu/build-kernel.sh
 
 # 4. Run a subsystem check: boots the VM, mkfs+mounts scratch btrfs, runs
 #    workload + bpftrace + checker, writes results to workloads/results/
@@ -48,7 +54,7 @@ bash qemu/run-vm-trace.sh extent-buffer-lock 60 kprobe
 
 ## xfstests as a traced workload
 
-xfstests is built into the image (`/opt/xfstests`, commit recorded in
+xfstests is built into the rootfs (`/opt/xfstests`, commit recorded in
 `GITCOMMIT`); its qgroup/quota groups are pre-built adversarial workloads —
 historical race reproducers — far nastier than the hand-rolled loops:
 
@@ -107,9 +113,12 @@ divergence on an xfstests trace is refinement input, not necessarily a bug.
 
 | File | Purpose |
 |---|---|
-| `Dockerfile` | Toolchain + QEMU + virtme-ng + guest userspace image |
+| `build-rootfs.sh` | Builds the Ubuntu 26.04 userspace dir (toolchain, QEMU, virtme-ng, bpftrace, Java, xfstests) |
+| `box.sh` | Runs a command inside that rootfs (bubblewrap) |
+| `Dockerfile` | Older docker recipe for the same package set; no longer used by the scripts |
 | `kernel.config` | Config fragment: btrfs debug, BPF/BTF, lockdep, virtio/9p |
-| `build-kernel.sh` | Builds bzImage inside the container (rootless) |
+| `build-kernel.sh` | Builds bzImage out of tree, inside the rootfs |
+| `build-prefix-kasan.sh` | Builds the pre-fix KASAN kernel from `patches/` in a scratch worktree |
 | `run-vm-trace.sh` | Boots the VM and runs one subsystem end-to-end |
 | `guest-run.sh` | Runs inside the guest: scratch mkfs/mount + harness |
 | `run-vm-xfstests.sh` | Boots the VM and runs xfstests as the traced workload |
@@ -138,11 +147,10 @@ To turn the qgroup race from a wall-clock window into a loud use-after-free
 report:
 
 ```bash
-# 1. Apply the pre-fix revert of btrfs_free_qgroup_config (unlocked free loop)
-#    in the shared source tree — look for the "PRE-FIX REVERT" marker in
-#    fs/btrfs/qgroup.c. (Already applied in ~/qemu-btrfs/btrfs-devel-for-next.)
-# 2. Build the out-of-tree KASAN kernel (leaves the in-tree bzImage intact):
-bash qemu/build-prefix-kasan.sh ~/qemu-btrfs/btrfs-devel-for-next
+# 1+2. Build the KASAN kernel. The script applies the pre-fix revert of
+#    btrfs_free_qgroup_config (patches/prefix-revert-cve-2025-39759.patch)
+#    to a scratch git worktree, so the main checkout is never modified:
+bash qemu/build-prefix-kasan.sh
 #    -> ~/qemu-btrfs/build-prefix-kasan/arch/x86/boot/bzImage
 # 3. Run the hammer against it. Point KSRC at the out-of-tree build dir (the
 #    run script boots $KSRC/arch/x86/boot/bzImage), and set CHURN=0 so the
@@ -163,7 +171,8 @@ path) — see the Jul 12 runs.
 
 | Var | Default | Meaning |
 |---|---|---|
-| `KSRC` | `~/qemu-btrfs/btrfs-devel-for-next` | kernel source dir |
+| `KSRC` | `~/qemu-btrfs/build-debug` | kernel build dir (holds `arch/x86/boot/bzImage`) |
+| `ROOTFS` | `~/qemu-btrfs/rootfs` | userspace dir from `build-rootfs.sh` |
 | `CPUS` | 8 | guest vCPUs (races need real SMP) |
 | `MEM` | 4G | guest RAM |
 | `NDISKS` | 4 | scratch virtio disks (4G sparse each) |

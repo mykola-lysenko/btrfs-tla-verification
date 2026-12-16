@@ -8,8 +8,8 @@
 # COVERAGE=1 additionally prints a transition-coverage report (which model
 # actions the trace exercised) via coverage_report.py.
 #
-# Requires: docker image btrfs-trace:latest (has java),
-#           ~/qemu-btrfs/tlc/tla2tools.jar
+# Requires: the rootfs from qemu/build-rootfs.sh (has java; entered with
+#           qemu/box.sh), ~/qemu-btrfs/tlc/tla2tools.jar
 set -euo pipefail
 
 TRACE="${1:?usage: validate-trace.sh <trace.jsonl> [max_events]}"
@@ -17,7 +17,7 @@ MAX="${2:-0}"
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(dirname "$(dirname "$DIR")")"
 TLC_JAR="${TLC_JAR:-$HOME/qemu-btrfs/tlc/tla2tools.jar}"
-IMAGE="${IMAGE:-btrfs-trace:latest}"
+BOX="$REPO/qemu/box.sh"
 
 # TRACE_FS selects one filesystem's event group (see trace_to_tla.py --fs)
 python3 "$REPO/tracing/trace_to_tla.py" "$TRACE" -o "$DIR" --max-events "$MAX" \
@@ -30,11 +30,10 @@ python3 "$REPO/tracing/trace_to_tla.py" "$TRACE" -o "$DIR" --max-events "$MAX" \
 # branch consumed the whole trace (ACCEPTED); TLC finishing with no error
 # => every branch got stuck (DIVERGENCE).
 run_tlc() {  # $1 = extra TLC args, $2 = log file
-    docker run --rm \
+    bash "$BOX" \
         -v "$(dirname "$TLC_JAR")":/tlc:ro \
-        -v "$DIR":/spec -w /spec \
-        "$IMAGE" \
-        java -XX:+UseParallelGC -Xss512m -cp /tlc/tla2tools.jar tlc2.TLC \
+        -v "$DIR":/spec -w /spec -- \
+        java -XX:+UseParallelGC -Xss512m -cp /tlc/tla2tools.jar tlc2.TLC -metadir /tmp/tlc-states \
              -workers "$(nproc)" $1 \
              -config "${TRACE_CFG:-BtrfsQgroupTrace.cfg}" BtrfsQgroupTrace.tla > "$2" 2>&1 || true
 }
@@ -61,11 +60,10 @@ if grep -q "Invariant TraceNotDone is violated" "$LOG"; then
         for cfg in "$DIR"/BtrfsQgroupTrace_probe_*.cfg; do
             name="$(basename "$cfg" .cfg)"; name="${name#BtrfsQgroupTrace_probe_}"
             PLOG="$DIR/last-probe-$name.log"
-            docker run --rm \
+            bash "$BOX" \
                 -v "$(dirname "$TLC_JAR")":/tlc:ro \
-                -v "$DIR":/spec -w /spec \
-                "$IMAGE" \
-                java -XX:+UseParallelGC -Xss512m -cp /tlc/tla2tools.jar tlc2.TLC \
+                -v "$DIR":/spec -w /spec -- \
+                java -XX:+UseParallelGC -Xss512m -cp /tlc/tla2tools.jar tlc2.TLC -metadir /tmp/tlc-states \
                      -workers "$(nproc)" -deadlock \
                      -config "$(basename "$cfg")" BtrfsQgroupTrace.tla > "$PLOG" 2>&1 || true
             if grep -qE "Invariant No\w+ is violated" "$PLOG"; then
