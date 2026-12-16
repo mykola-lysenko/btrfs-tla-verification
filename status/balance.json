@@ -1,0 +1,120 @@
+{
+ "subsystem": "balance",
+ "pass": true,
+ "date": "2026-12-16T22:13:21Z",
+ "commit": "78d2dc5e696270a1b8bb5d2c787cc2c1aedf93c7",
+ "worktree_dirty": true,
+ "checks": {
+  "parse": {
+   "pass": true,
+   "errors": []
+  },
+  "configs": {
+   "pass": true,
+   "results": [
+    {
+     "config": "BtrfsBalanceLifecycle_buggy.cfg",
+     "expect": {
+      "violates": "NoResumeAssert"
+     },
+     "got": {
+      "violates": "NoResumeAssert",
+      "trace_states": 22
+     },
+     "pass": true
+    },
+    {
+     "config": "BtrfsBalanceLifecycle_buggy.cfg [FixCleanupUnlessPaused=TRUE]",
+     "expect": {
+      "clean": true
+     },
+     "got": {
+      "clean": true,
+      "distinct_states": 2664
+     },
+     "pass": true
+    },
+    {
+     "config": "BtrfsBalanceLifecycle_fixed.cfg",
+     "expect": {
+      "clean": true,
+      "distinct_states": 130441
+     },
+     "got": {
+      "clean": true,
+      "distinct_states": 130441
+     },
+     "pass": true
+    },
+    {
+     "config": "BtrfsBalanceLifecycle_resumereset.cfg",
+     "expect": {
+      "violates": "NoResumeResetsPausedBalance"
+     },
+     "got": {
+      "violates": "NoResumeResetsPausedBalance",
+      "trace_states": 25
+     },
+     "pass": true
+    }
+   ]
+  },
+  "golden": {
+   "pass": true,
+   "results": [
+    {
+     "name": "7.4-workload",
+     "pass": true,
+     "got": "RESULT: TRACE ACCEPTED \u2014 all 1516 events are a behavior of BtrfsBalanceLifecycle",
+     "events": 1516,
+     "actions_exercised": 46
+    }
+   ]
+  },
+  "mutation": {
+   "pass": true,
+   "results": [
+    {
+     "name": "7.4-workload",
+     "pass": true,
+     "mutants": 24,
+     "killed": 24,
+     "controls": 2,
+     "controls_accepted": 2,
+     "failures": []
+    }
+   ]
+  },
+  "coverage": {
+   "pass": true,
+   "actions": 46,
+   "exercised": 46,
+   "waived": [],
+   "unexplained": [],
+   "stale_waivers": []
+  },
+  "tracer": {
+   "pass": true,
+   "probe_targets": [
+    "btrfs_balance",
+    "btrfs_cancel_balance",
+    "btrfs_exclop_balance",
+    "btrfs_ioctl",
+    "btrfs_pause_balance",
+    "describe_balance_start_or_resume",
+    "reset_balance_state"
+   ],
+   "kernel_build": "/home/prozak/qemu-btrfs/build-debug",
+   "errors": []
+  },
+  "protected": {
+   "pass": true,
+   "branch": "auto/balance",
+   "base": "origin/master",
+   "merge_base": "78d2dc5e696270a1b8bb5d2c787cc2c1aedf93c7",
+   "files_changed": 22,
+   "protected_touched": [],
+   "infra_branch": false
+  }
+ }
+}

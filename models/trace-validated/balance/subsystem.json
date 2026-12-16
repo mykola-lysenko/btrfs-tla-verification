@@ -1,0 +1,53 @@
+{
+ "name": "balance",
+ "summary": "Balance start / pause / resume / cancel. The race fixed by b19c98f237cd (a balance that finishes with a pause request pending is left half-alive; the next resume trips an assertion) emerges from the pre-fix config.",
+ "model": "BtrfsBalanceLifecycle",
+ "trace_spec": "BtrfsBalanceTrace",
+ "trace_cfg": "BtrfsBalanceTrace.cfg",
+ "kernel_files": ["fs/btrfs/volumes.c", "fs/btrfs/ioctl.c", "fs/btrfs/fs.c"],
+ "kprobe_script": "tracing/bpftrace/btrfs_balance.bt",
+ "workload": "workloads/balance/workload.sh",
+
+ "trace": {
+  "observable": [
+   "BalanceIoctl_Enter", "BalanceIoctl_Done",
+   "Balance_Enter", "Balance_Done", "Balance_DoneCanceled", "Balance_DoneEinval",
+   "BalanceRunning",
+   "ExclopBalance_Paused", "ExclopBalance_Resume",
+   "ResetBalanceState_Enter", "ResetBalanceState_Done",
+   "PauseBalance_Enter", "PauseBalance_Done", "PauseBalance_DoneNotConn",
+   "CancelBalance_Enter", "CancelBalance_Done", "CancelBalance_DoneNotConn"
+  ],
+  "fixed_tasks": {},
+  "group_by": "fs",
+  "group_active_actions": ["BalanceIoctl_Enter"],
+  "kernel_constants": []
+ },
+
+ "mutation": {
+  "per_op": 6,
+  "causal_pairs": [
+   {"cause": "PauseBalance_Enter", "effect": "ExclopBalance_Paused"}
+  ]
+ },
+
+ "configs": [
+  {"cfg": "BtrfsBalanceLifecycle_buggy.cfg", "expect": {"violates": "NoResumeAssert"}},
+  {"cfg": "BtrfsBalanceLifecycle_buggy.cfg", "constants": {"FixCleanupUnlessPaused": "TRUE"},
+   "expect": {"clean": true}},
+  {"cfg": "BtrfsBalanceLifecycle_fixed.cfg", "expect": {"clean": true, "distinct_states": 130441}},
+  {"cfg": "BtrfsBalanceLifecycle_resumereset.cfg", "expect": {"violates": "NoResumeResetsPausedBalance"}}
+ ],
+
+ "golden_traces": [
+  {"name": "7.4-workload", "path": "traces/golden/balance/7.4-workload/trace.jsonl.gz",
+   "kernel": "7.4", "events": 1516, "mutation": true,
+   "sha256": "1576f233b7b2bc5710498273a3ba82080a9208d2f1da8f81b92a55c8f242def7"}
+ ],
+
+ "coverage": {
+  "non_actions": [],
+  "unexercised": {},
+  "derived": []
+ }
+}
