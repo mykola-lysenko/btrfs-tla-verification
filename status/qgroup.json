@@ -1,0 +1,214 @@
+{
+ "subsystem": "qgroup",
+ "pass": true,
+ "date": "2026-12-16T20:00:04Z",
+ "commit": "328f5692d7bef3f440712f6c23d21771904daf78",
+ "worktree_dirty": false,
+ "checks": {
+  "parse": {
+   "pass": true,
+   "errors": []
+  },
+  "configs": {
+   "pass": true,
+   "results": [
+    {
+     "config": "BtrfsQgroupLifecycle_buggy.cfg",
+     "expect": {
+      "violates": "NoUAF"
+     },
+     "got": {
+      "violates": "NoUAF",
+      "trace_states": 23
+     },
+     "pass": true
+    },
+    {
+     "config": "BtrfsQgroupLifecycle_buggy.cfg [RejectRescanBit=FALSE]",
+     "expect": {
+      "violates": "NoUAF"
+     },
+     "got": {
+      "violates": "NoUAF",
+      "trace_states": 23
+     },
+     "pass": true
+    },
+    {
+     "config": "BtrfsQgroupLifecycle_fixed.cfg",
+     "expect": {
+      "clean": true,
+      "distinct_states": 12586
+     },
+     "got": {
+      "clean": true,
+      "distinct_states": 12586
+     },
+     "pass": true
+    },
+    {
+     "config": "BtrfsQgroupLifecycle_fixed.cfg [RejectRescanBit=FALSE]",
+     "expect": {
+      "clean": true,
+      "distinct_states": 117452
+     },
+     "got": {
+      "clean": true,
+      "distinct_states": 117452
+     },
+     "pass": true
+    },
+    {
+     "config": "BtrfsQgroupLifecycle_workerrace.cfg",
+     "expect": {
+      "violates": "NoWorkerRaceWithFree"
+     },
+     "got": {
+      "violates": "NoWorkerRaceWithFree",
+      "trace_states": 27
+     },
+     "pass": true
+    },
+    {
+     "config": "BtrfsQgroupLifecycle_workerrace.cfg [RejectRescanBit=FALSE]",
+     "expect": {
+      "violates": "NoWorkerRaceWithFree"
+     },
+     "got": {
+      "violates": "NoWorkerRaceWithFree",
+      "trace_states": 27
+     },
+     "pass": true
+    },
+    {
+     "config": "BtrfsQgroupLifecycle_workerrace.cfg [FixFreeHoldsQgroupLock=TRUE]",
+     "expect": {
+      "clean": true
+     },
+     "got": {
+      "clean": true,
+      "distinct_states": 12586
+     },
+     "pass": true
+    },
+    {
+     "config": "BtrfsQgroupLifecycle_stuckflag.cfg",
+     "expect": {
+      "violates": "NoStuckRescanFlag"
+     },
+     "got": {
+      "violates": "NoStuckRescanFlag",
+      "trace_states": 36
+     },
+     "pass": true
+    },
+    {
+     "config": "BtrfsQgroupLifecycle_stuckflag.cfg [RejectRescanBit=FALSE]",
+     "expect": {
+      "clean": true
+     },
+     "got": {
+      "clean": true,
+      "distinct_states": 816
+     },
+     "pass": true
+    }
+   ]
+  },
+  "golden": {
+   "pass": true,
+   "results": [
+    {
+     "name": "7.1-workload",
+     "pass": true,
+     "got": "RESULT: TRACE ACCEPTED \u2014 all 1422 events are a behavior of BtrfsQgroupLifecycle",
+     "events": 1422,
+     "actions_exercised": 42
+    },
+    {
+     "name": "7.4-workload",
+     "pass": true,
+     "got": "RESULT: TRACE ACCEPTED \u2014 all 2422 events are a behavior of BtrfsQgroupLifecycle",
+     "events": 2422,
+     "actions_exercised": 44
+    },
+    {
+     "name": "7.1-xfstests-btrfs-022",
+     "pass": true,
+     "got": "RESULT: TRACE ACCEPTED \u2014 all 42 events are a behavior of BtrfsQgroupLifecycle",
+     "events": 42,
+     "actions_exercised": 40
+    }
+   ]
+  },
+  "mutation": {
+   "pass": true,
+   "results": [
+    {
+     "name": "7.1-workload",
+     "pass": true,
+     "mutants": 24,
+     "killed": 24,
+     "controls": 2,
+     "controls_accepted": 2,
+     "failures": []
+    },
+    {
+     "name": "7.4-workload",
+     "pass": true,
+     "mutants": 24,
+     "killed": 24,
+     "controls": 2,
+     "controls_accepted": 2,
+     "failures": []
+    }
+   ]
+  },
+  "coverage": {
+   "pass": true,
+   "actions": 57,
+   "exercised": 56,
+   "waived": [
+    "D_WaitBlocked"
+   ],
+   "unexplained": [],
+   "stale_waivers": []
+  },
+  "tracer": {
+   "pass": true,
+   "probe_targets": [
+    "btrfs_clean_one_deleted_snapshot",
+    "btrfs_free_qgroup_config",
+    "btrfs_qgroup_rescan",
+    "btrfs_qgroup_rescan_worker",
+    "btrfs_qgroup_wait_for_completion",
+    "btrfs_quota_disable",
+    "btrfs_quota_enable",
+    "qgroup_rescan_zero_tracking"
+   ],
+   "kernel_build": "/home/prozak/qemu-btrfs/build-debug",
+   "errors": []
+  },
+  "protected": {
+   "pass": true,
+   "branch": "infra/gate-on-master",
+   "base": "origin/master",
+   "merge_base": "332df9108f0300645cf6e32971d4d11b948a12c4",
+   "files_changed": 341,
+   "protected_touched": [
+    "M models/trace-validated/coverage_report.py (gate or shared tool)",
+    "M models/trace-validated/mutation-test.sh (gate or shared tool)",
+    "A models/trace-validated/tlc.sh (gate or shared tool)",
+    "M models/trace-validated/validate-trace.sh (gate or shared tool)",
+    "A scripts/add-golden.sh (gate or shared tool)",
+    "A scripts/gate-selftest.sh (gate or shared tool)",
+    "A scripts/gate.py (gate or shared tool)",
+    "A scripts/gate.sh (gate or shared tool)",
+    "M tracing/mutate_trace.py (gate or shared tool)",
+    "M tracing/trace_to_tla.py (gate or shared tool)",
+    "A tracing/tracelib.py (gate or shared tool)"
+   ],
+   "infra_branch": true
+  }
+ }
+}
