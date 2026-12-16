@@ -64,15 +64,16 @@
    "sha256": "8d624aafcecdfcd6d2e09e8698374cd5af8d6ae30d563f7c51ac57611077f036"},
   {"name": "7.1-xfstests-btrfs-022", "path": "traces/golden/qgroup/7.1-xfstests-btrfs-022/trace.jsonl.gz",
    "kernel": "7.1", "events": 42,
-   "sha256": "b7d02e7b2e285a1fe817d0b5a8af679e300f02dd0ebf153c9fcee87d4ba61f5d"}
+   "sha256": "b7d02e7b2e285a1fe817d0b5a8af679e300f02dd0ebf153c9fcee87d4ba61f5d"},
+  {"name": "7.4-stuck-rescan", "path": "traces/golden/qgroup/7.4-stuck-rescan/trace.jsonl.gz",
+   "kernel": "7.4", "events": 38, "mutation": true,
+   "sha256": "12da02240fe4a129274855c6a048d3bf5484bb82938f078fc4c705375237ee5a"}
  ],
 
  "coverage": {
   "non_actions": ["Worker", "Tasks", "NoTask", "vars", "UserPCs", "WorkerPCs", "TypeOK",
                   "Init", "Observable", "Internal", "ObservableNames", "Next", "Spec", "NoUAF"],
-  "unexercised": {
-   "D_WaitBlocked": "Disable finding the rescan worker mid-scan. No golden trace has it: the workload's scans finish before the next disable arrives. Reproduced on a 7.4-rc6 kernel by workloads/qgroup-stuck-rescan (dmesg 'qgroup scan paused'), but that run was not traced; a traced run of it would retire this waiver."
-  },
+  "unexercised": {},
   "derived": [
    {"label": "E_Check early-exit (quota already on)", "a": "E_Check", "b": "E_Create"},
    {"label": "E_RescanInit -EINPROGRESS", "a": "E_RescanInit", "b": "E_ZTEnter"},

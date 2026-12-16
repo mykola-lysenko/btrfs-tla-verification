@@ -66,7 +66,7 @@ InternalOf(t) ==
     \* folded into its two observable events
 
 \* Anticipatory cross-task steps — handoffs whose effect precedes the
-\* handing task's next observable event. Two exist in this protocol:
+\* handing task's next observable event. Three exist in this protocol:
 \*   Enqueue: E_Queue/R_Queue set workerQueued, enabling RescanWorker_Enter
 \*     before the queueing ioctl returns (its Done event comes later).
 \*   WorkerFinish: the worker's scan and completion steps run between its
@@ -74,8 +74,17 @@ InternalOf(t) ==
 \*     (W_ScanLock/Unlock, unobserved), and W_Finish's complete_all can
 \*     unblock a waiter's WaitRescanCompletion_Done before the worker's own
 \*     RescanWorker_Done (kretprobe at function exit) appears.
+\*   DisableStop: disable's clear_bit(QUOTA_ENABLED) is what makes the
+\*     worker's rescan_should_stop() true, so the worker can exit paused
+\*     (RescanWorker_Done, FLAG_RESCAN left set) before the disabling
+\*     task's next event, FreeQgroupConfig_Enter. Its read of
+\*     rescan_running likewise has to be able to precede W_Finish, or the
+\*     disable could never be seen to block (D_WaitBlocked). All four steps
+\*     are unobservable: the wait is inlined into btrfs_quota_disable.
 \* Any OTHER hidden cross-task dependency would deadlock TLC.
 Enqueue      == \E t \in UserTasks : E_Queue(t) \/ R_Queue(t)
+DisableStop  == \E t \in UserTasks :
+                    D_Check(t) \/ D_ClearEnabled(t) \/ D_WaitEnter(t) \/ D_WaitRead(t)
 WorkerFinish == W_ScanLock \/ W_ScanUnlock \/ W_ExitLoop \/ W_Finish
 
 TNext ==
@@ -83,7 +92,7 @@ TNext ==
        /\ Observable(Trace[idx].task, Trace[idx].action)
        /\ idx' = idx + 1
     \/ /\ idx <= Len(Trace)
-       /\ (InternalOf(NextTask) \/ Enqueue \/ WorkerFinish)
+       /\ (InternalOf(NextTask) \/ Enqueue \/ WorkerFinish \/ DisableStop)
        /\ UNCHANGED idx
 
 TSpec == TInit /\ [][TNext]_tvars

@@ -1,9 +1,9 @@
 {
  "subsystem": "qgroup",
  "pass": true,
- "date": "2026-12-16T20:00:04Z",
- "commit": "328f5692d7bef3f440712f6c23d21771904daf78",
- "worktree_dirty": false,
+ "date": "2026-12-16T21:48:27Z",
+ "commit": "78d2dc5e696270a1b8bb5d2c787cc2c1aedf93c7",
+ "worktree_dirty": true,
  "checks": {
   "parse": {
    "pass": true,
@@ -123,14 +123,14 @@
      "pass": true,
      "got": "RESULT: TRACE ACCEPTED \u2014 all 1422 events are a behavior of BtrfsQgroupLifecycle",
      "events": 1422,
-     "actions_exercised": 42
+     "actions_exercised": 43
     },
     {
      "name": "7.4-workload",
      "pass": true,
      "got": "RESULT: TRACE ACCEPTED \u2014 all 2422 events are a behavior of BtrfsQgroupLifecycle",
      "events": 2422,
-     "actions_exercised": 44
+     "actions_exercised": 45
     },
     {
      "name": "7.1-xfstests-btrfs-022",
@@ -138,6 +138,13 @@
      "got": "RESULT: TRACE ACCEPTED \u2014 all 42 events are a behavior of BtrfsQgroupLifecycle",
      "events": 42,
      "actions_exercised": 40
+    },
+    {
+     "name": "7.4-stuck-rescan",
+     "pass": true,
+     "got": "RESULT: TRACE ACCEPTED \u2014 all 38 events are a behavior of BtrfsQgroupLifecycle",
+     "events": 38,
+     "actions_exercised": 46
     }
    ]
   },
@@ -161,16 +168,23 @@
      "controls": 2,
      "controls_accepted": 2,
      "failures": []
+    },
+    {
+     "name": "7.4-stuck-rescan",
+     "pass": true,
+     "mutants": 19,
+     "killed": 19,
+     "controls": 2,
+     "controls_accepted": 2,
+     "failures": []
     }
    ]
   },
   "coverage": {
    "pass": true,
    "actions": 57,
-   "exercised": 56,
-   "waived": [
-    "D_WaitBlocked"
-   ],
+   "exercised": 57,
+   "waived": [],
    "unexplained": [],
    "stale_waivers": []
   },
@@ -191,24 +205,12 @@
   },
   "protected": {
    "pass": true,
-   "branch": "infra/gate-on-master",
+   "branch": "auto/qgroup",
    "base": "origin/master",
-   "merge_base": "332df9108f0300645cf6e32971d4d11b948a12c4",
-   "files_changed": 341,
-   "protected_touched": [
-    "M models/trace-validated/coverage_report.py (gate or shared tool)",
-    "M models/trace-validated/mutation-test.sh (gate or shared tool)",
-    "A models/trace-validated/tlc.sh (gate or shared tool)",
-    "M models/trace-validated/validate-trace.sh (gate or shared tool)",
-    "A scripts/add-golden.sh (gate or shared tool)",
-    "A scripts/gate-selftest.sh (gate or shared tool)",
-    "A scripts/gate.py (gate or shared tool)",
-    "A scripts/gate.sh (gate or shared tool)",
-    "M tracing/mutate_trace.py (gate or shared tool)",
-    "M tracing/trace_to_tla.py (gate or shared tool)",
-    "A tracing/tracelib.py (gate or shared tool)"
-   ],
-   "infra_branch": true
+   "merge_base": "78d2dc5e696270a1b8bb5d2c787cc2c1aedf93c7",
+   "files_changed": 8,
+   "protected_touched": [],
+   "infra_branch": false
   }
  }
 }

@@ -152,12 +152,15 @@ the trace ever have a disable inside the wait while another task sat in the
 rescan commit window (the CVE setup), or the free loop running while anyone
 held a live iterator?
 
-For the three golden traces (`traces/golden/qgroup/`): the 7.1 workload
+For the four golden traces (`traces/golden/qgroup/`): the 7.1 workload
 trace exercises 42 of the model's 57 actions, the 7.4 one 44 and the
-xfstests btrfs/022 one 40; together they reach 56. The one they miss is
-`D_WaitBlocked`: every disable sailed through the wait, none found the
-worker mid-scan. All 24 mutants of each workload trace are killed with both
-controls accepted. Both witness probes report *never entered* on the 7.1
+xfstests btrfs/022 one 40; together those three reach 56. The one they miss
+is `D_WaitBlocked`: every disable sailed through the wait, none found the
+worker mid-scan. The fourth, a traced run of the stuck-flag reproducer
+(`bash qemu/run-vm-trace.sh qgroup-stuck-rescan 60 kprobe`), has a disable
+that pauses the running worker and brings the total to 57 of 57. All 24
+mutants of each workload trace and all 19 of the reproducer trace are
+killed with both controls accepted. Both witness probes report *never entered* on the 7.1
 workload trace: no rescan was in its commit window while a disable waited.
 So the traces validate the lock/flag protocol and the happy paths
 thoroughly, while the CVE-window interleaving itself rests on the
@@ -272,6 +275,20 @@ And the first 7.4-rc6 trace taught three more:
     `btrfs_qgroup_rescan`** (`R_IoctlCheck`), so a rescan cannot be entered
     while enable has set FLAG_ON but not yet QUOTA_ENABLED, unless the
     check raced.
+
+And the traced run of the stuck-flag reproducer taught one about the
+replay itself:
+
+12. **Disable stopping the worker is a third anticipatory handoff.** The
+    trace has `QuotaDisable_Enter`, then the worker's `RescanWorker_Done`,
+    then the disabling task's `FreeQgroupConfig_Enter`. The worker exited
+    because disable cleared `QUOTA_ENABLED`, but replay only let the task
+    owning the next event take unobserved steps, so the clear could not
+    precede the worker's exit. The model took the exit for a completed scan,
+    cleared `FLAG_RESCAN`, and diverged seven events later when a rescan
+    returned `-EINPROGRESS` at once. The replay spec now lets a disabling
+    task's steps up to its read of `rescan_running` run ahead
+    (`DisableStop`). The lifecycle model did not change.
 
 Traces also carry an `"fs"` field now (the fs_info pointer): xfstests
 mounts several btrfs filesystems at once (TEST_DEV + scratch, and each
