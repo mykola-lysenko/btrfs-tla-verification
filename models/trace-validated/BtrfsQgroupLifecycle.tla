@@ -2,7 +2,9 @@
 (***************************************************************************)
 (* Faithful model of the btrfs qgroup enable / disable / rescan lifecycle, *)
 (* extracted from fs/btrfs/qgroup.c + ioctl.c of btrfs-devel for-next      *)
-(* ("7.1.0-rc7", which contains the CVE-2025-39759 fix).                   *)
+(* ("7.1.0-rc7", which contains the CVE-2025-39759 fix), and updated for   *)
+(* 7.4-rc6 (RejectRescanBit selects between the two; line numbers in       *)
+(* comments are 7.1-rc7 unless marked).                                    *)
 (*                                                                         *)
 (* Unlike the earlier models in models/track-c (which encode the UAF as a  *)
 (* state flag by construction), this model encodes the kernel's actual     *)
@@ -62,10 +64,14 @@ EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
     UserTasks,              \* user threads issuing quota ioctls
-    FixFreeHoldsQgroupLock  \* TRUE: kernel with the CVE-2025-39759 fix
+    FixFreeHoldsQgroupLock, \* TRUE: kernel with the CVE-2025-39759 fix
+    RejectRescanBit         \* TRUE: kernel with 27a895d6ec8d (v7.4-rc1+),
+                            \* "reject new qgroup rescan during subvolume
+                            \* dropping"; FALSE: the 7.1-rc7 behavior
 
 Worker == "worker"          \* the single qgroup_rescan_work item
-Tasks  == UserTasks \cup {Worker}
+Cleaner == "cleaner"        \* the btrfs-cleaner kthread
+Tasks  == UserTasks \cup {Worker, Cleaner}
 NoTask == "none"
 
 VARIABLES
@@ -77,6 +83,7 @@ VARIABLES
     completionDone, \* qgroup_rescan_completion (complete_all sticky, reset by init_completion)
     workerQueued,   \* qgroup_rescan_work queued but not yet executing
     workerStopped,  \* the worker's local `stopped` (rescan_should_stop() at loop exit)
+    rejectRescan,   \* BTRFS_QGROUP_RUNTIME_BIT_REJECT_RESCAN (7.4+)
     qgroupLock,     \* fs_info->qgroup_lock  (spinlock)  : NoTask or holder
     rescanLock,     \* fs_info->qgroup_rescan_lock (mutex): NoTask or holder
     subvolSem,      \* fs_info->subvol_sem (write)       : NoTask or holder
@@ -85,8 +92,8 @@ VARIABLES
     pc              \* program counter per task
 
 vars == <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
-          completionDone, workerQueued, workerStopped, qgroupLock, rescanLock,
-          subvolSem, iterating, uafOccurred, pc>>
+          completionDone, workerQueued, workerStopped, rejectRescan,
+          qgroupLock, rescanLock, subvolSem, iterating, uafOccurred, pc>>
 
 UserPCs == {"idle",
             \* btrfs_quota_enable
@@ -98,7 +105,7 @@ UserPCs == {"idle",
             "d_free_enter", "d_free_lock", "d_free_do", "d_free_done",
             "d_clean", "d_done",
             \* btrfs_qgroup_rescan (rescan ioctl)
-            "r_init", "r_commit", "r_zt_enter", "r_zt_iter", "r_zt_done",
+            "r_ioctl", "r_init", "r_commit", "r_zt_enter", "r_zt_iter", "r_zt_done",
             "r_queue", "r_done",
             \* standalone btrfs_qgroup_wait_for_completion (rescan -w etc.)
             "u_wait_read", "u_wait_block", "u_wait_done",
@@ -106,6 +113,15 @@ UserPCs == {"idle",
             "m_wait_read", "m_wait_block", "m_wait_done",
             "m_free_enter", "m_free_lock", "m_free_do", "m_free_done"}
 WorkerPCs == {"w_idle", "w_run", "w_scan", "w_finish", "w_exit"}
+CleanerPCs == {"c_idle", "c_drop"}
+
+\* btrfs_quota_disable runs with cleaner_mutex held (lockdep_assert_held at
+\* its top; the ioctl wrapper takes it), and the cleaner holds the same
+\* mutex around btrfs_clean_one_deleted_snapshot, so the two exclude.
+DStates  == {"d_check", "d_clear_enabled", "d_wait_enter", "d_wait_read",
+             "d_wait_block", "d_wait_done", "d_trans", "d_clear_root",
+             "d_free_enter", "d_free_lock", "d_free_do", "d_free_done",
+             "d_clean", "d_done"}
 
 \* A task inside the unmount path = BTRFS_FS_CLOSING is set (close_ctree
 \* sets it before the qgroup teardown steps modeled here).
@@ -118,21 +134,25 @@ TypeOK ==
     /\ flagOn \in BOOLEAN /\ flagRescan \in BOOLEAN
     /\ rescanRunning \in BOOLEAN /\ completionDone \in BOOLEAN
     /\ workerQueued \in BOOLEAN /\ workerStopped \in BOOLEAN
+    /\ rejectRescan \in BOOLEAN
     /\ qgroupLock \in Tasks \cup {NoTask}
     /\ rescanLock \in Tasks \cup {NoTask}
     /\ subvolSem \in Tasks \cup {NoTask}
     /\ iterating \subseteq Tasks
     /\ uafOccurred \in BOOLEAN
-    /\ pc \in [Tasks -> UserPCs \cup WorkerPCs]
+    /\ pc \in [Tasks -> UserPCs \cup WorkerPCs \cup CleanerPCs]
 
 Init ==
     /\ quotaRoot = FALSE /\ quotaEnabled = FALSE
     /\ flagOn = FALSE /\ flagRescan = FALSE
     /\ rescanRunning = FALSE /\ completionDone = FALSE
     /\ workerQueued = FALSE /\ workerStopped = FALSE
+    /\ rejectRescan = FALSE
     /\ qgroupLock = NoTask /\ rescanLock = NoTask /\ subvolSem = NoTask
     /\ iterating = {} /\ uafOccurred = FALSE
-    /\ pc = [t \in Tasks |-> IF t = Worker THEN "w_idle" ELSE "idle"]
+    /\ pc = [t \in Tasks |-> CASE t = Worker  -> "w_idle"
+                              [] t = Cleaner -> "c_idle"
+                              [] OTHER       -> "idle"]
 
 (***************************************************************************)
 (* btrfs_quota_enable — under subvol_sem (taken in the ioctl wrapper       *)
@@ -146,27 +166,34 @@ QuotaEnableEnter(t) ==      \* observable: QuotaEnable_Enter
     /\ pc' = [pc EXCEPT ![t] = "e_check"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, iterating, uafOccurred>>
+                   rescanLock, iterating, uafOccurred, rejectRescan>>
 
 E_Check(t) ==               \* internal: if (fs_info->quota_root) goto out
     /\ pc[t] = "e_check"
     /\ pc' = [pc EXCEPT ![t] = IF quotaRoot THEN "e_done" ELSE "e_create"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 E_Create(t) ==              \* internal: create quota tree inside the enable
-                            \* transaction. qgroup.c:1104 OVERWRITES
+                            \* transaction. 7.1: qgroup.c:1104 OVERWRITES
                             \* qgroup_flags = FLAG_ON, clearing a stale
                             \* FLAG_RESCAN left by a scan paused mid-disable.
+                            \* 7.4 (27a895d6ec8d): only set_bit(BIT_ON), so
+                            \* as not to wipe REJECT_RESCAN — which also
+                            \* stops clearing the stale FLAG_RESCAN (see
+                            \* NoStuckRescanFlag below).
                             \* Note the real window this opens: flagOn is set
                             \* here but quota_root only after the commit.
     /\ pc[t] = "e_create"
-    /\ flagOn' = TRUE /\ flagRescan' = FALSE
+    /\ flagOn' = TRUE
+    /\ flagRescan' = IF RejectRescanBit THEN flagRescan ELSE FALSE
     /\ pc' = [pc EXCEPT ![t] = "e_setroot"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 E_SetRoot(t) ==             \* internal: qgroup.c:1254-1259, under qgroup_lock
     /\ pc[t] = "e_setroot" /\ qgroupLock = NoTask
@@ -174,7 +201,7 @@ E_SetRoot(t) ==             \* internal: qgroup.c:1254-1259, under qgroup_lock
     /\ pc' = [pc EXCEPT ![t] = "e_rescaninit"]
     /\ UNCHANGED <<flagOn, flagRescan, rescanRunning, completionDone,
                    workerQueued, workerStopped, qgroupLock, rescanLock,
-                   subvolSem, iterating, uafOccurred>>
+                   subvolSem, iterating, uafOccurred, rejectRescan>>
 
 E_SimpleSkip(t) ==          \* internal: simple-quotas enable (squota,
                             \* BTRFS_QUOTA_CTL_ENABLE_SIMPLE_QUOTA) skips the
@@ -190,13 +217,15 @@ E_SimpleSkip(t) ==          \* internal: simple-quotas enable (squota,
     /\ pc' = [pc EXCEPT ![t] = "e_done"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 E_RescanInit(t) ==          \* internal: qgroup_rescan_init(fs_info, 0, 1)
     /\ pc[t] = "e_rescaninit" /\ rescanLock = NoTask
-    /\ IF flagRescan
-       THEN \* -EINPROGRESS: someone already started a rescan; enable
-            \* tolerates this (ASSERT ret == -EINPROGRESS; ret = 0)
+    /\ IF flagRescan \/ rejectRescan
+       THEN \* -EINPROGRESS: someone already started a rescan (or, 7.4+,
+            \* the cleaner is dropping a subvolume); enable tolerates
+            \* this (ASSERT ret == -EINPROGRESS; ret = 0)
             /\ pc' = [pc EXCEPT ![t] = "e_done"]
             /\ UNCHANGED <<flagRescan, completionDone>>
        ELSE /\ flagRescan' = TRUE
@@ -204,14 +233,15 @@ E_RescanInit(t) ==          \* internal: qgroup_rescan_init(fs_info, 0, 1)
             /\ pc' = [pc EXCEPT ![t] = "e_zt_enter"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, rescanRunning,
                    workerQueued, workerStopped, qgroupLock, rescanLock,
-                   subvolSem, iterating, uafOccurred>>
+                   subvolSem, iterating, uafOccurred, rejectRescan>>
 
 E_ZTEnter(t) ==             \* observable: RescanZeroTracking_Enter
     /\ pc[t] = "e_zt_enter"
     /\ pc' = [pc EXCEPT ![t] = "e_zt_iter"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 E_ZTLock(t) ==              \* internal: spin_lock(qgroup_lock); start iterating
     /\ pc[t] = "e_zt_iter" /\ qgroupLock = NoTask /\ t \notin iterating
@@ -219,7 +249,7 @@ E_ZTLock(t) ==              \* internal: spin_lock(qgroup_lock); start iterating
     /\ iterating' = iterating \cup {t}
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, rescanLock,
-                   subvolSem, uafOccurred, pc>>
+                   subvolSem, uafOccurred, pc, rejectRescan>>
 
 E_ZTUnlock(t) ==            \* internal: iteration finished; spin_unlock
     /\ pc[t] = "e_zt_iter" /\ qgroupLock = t /\ t \in iterating
@@ -228,14 +258,15 @@ E_ZTUnlock(t) ==            \* internal: iteration finished; spin_unlock
     /\ pc' = [pc EXCEPT ![t] = "e_zt_done"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, rescanLock,
-                   subvolSem, uafOccurred>>
+                   subvolSem, uafOccurred, rejectRescan>>
 
 E_ZTDone(t) ==              \* observable: RescanZeroTracking_Done
     /\ pc[t] = "e_zt_done"
     /\ pc' = [pc EXCEPT ![t] = "e_queue"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 E_Queue(t) ==               \* internal: qgroup.c:1268-1270 (no rescan_lock here;
                             \* safe because enable holds subvol_sem)
@@ -244,7 +275,7 @@ E_Queue(t) ==               \* internal: qgroup.c:1268-1270 (no rescan_lock here
     /\ pc' = [pc EXCEPT ![t] = "e_done"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, completionDone,
                    workerStopped, qgroupLock, rescanLock, subvolSem,
-                   iterating, uafOccurred>>
+                   iterating, uafOccurred, rejectRescan>>
 
 QuotaEnableDone(t) ==       \* observable: QuotaEnable_Done
     /\ pc[t] = "e_done" /\ subvolSem = t
@@ -252,7 +283,7 @@ QuotaEnableDone(t) ==       \* observable: QuotaEnable_Done
     /\ pc' = [pc EXCEPT ![t] = "idle"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, iterating, uafOccurred>>
+                   rescanLock, iterating, uafOccurred, rejectRescan>>
 
 (***************************************************************************)
 (* btrfs_quota_disable — under subvol_sem.                                 *)
@@ -261,18 +292,20 @@ QuotaEnableDone(t) ==       \* observable: QuotaEnable_Done
 QuotaDisableEnter(t) ==     \* observable: QuotaDisable_Enter
     /\ t \in UserTasks /\ pc[t] = "idle" /\ subvolSem = NoTask
     /\ ~Closing
+    /\ pc[Cleaner] = "c_idle"   \* cleaner_mutex (see DStates)
     /\ subvolSem' = t
     /\ pc' = [pc EXCEPT ![t] = "d_check"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, iterating, uafOccurred>>
+                   rescanLock, iterating, uafOccurred, rejectRescan>>
 
 D_Check(t) ==               \* internal: if (!fs_info->quota_root) goto out
     /\ pc[t] = "d_check"
     /\ pc' = [pc EXCEPT ![t] = IF quotaRoot THEN "d_clear_enabled" ELSE "d_done"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 D_ClearEnabled(t) ==        \* internal: clear_bit(BTRFS_FS_QUOTA_ENABLED)
     /\ pc[t] = "d_clear_enabled"
@@ -280,7 +313,7 @@ D_ClearEnabled(t) ==        \* internal: clear_bit(BTRFS_FS_QUOTA_ENABLED)
     /\ pc' = [pc EXCEPT ![t] = "d_wait_enter"]
     /\ UNCHANGED <<quotaRoot, flagOn, flagRescan, rescanRunning, completionDone,
                    workerQueued, workerStopped, qgroupLock, rescanLock,
-                   subvolSem, iterating, uafOccurred>>
+                   subvolSem, iterating, uafOccurred, rejectRescan>>
 
 D_WaitEnter(t) ==           \* internal: btrfs_qgroup_wait_for_completion is
                             \* inlined into btrfs_quota_disable (same TU), so
@@ -289,7 +322,8 @@ D_WaitEnter(t) ==           \* internal: btrfs_qgroup_wait_for_completion is
     /\ pc' = [pc EXCEPT ![t] = "d_wait_read"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 D_WaitRead(t) ==            \* internal: read rescan_running under rescan_lock;
                             \* THE HOLE: returns immediately if it is false,
@@ -298,28 +332,32 @@ D_WaitRead(t) ==            \* internal: read rescan_running under rescan_lock;
     /\ pc' = [pc EXCEPT ![t] = IF rescanRunning THEN "d_wait_block" ELSE "d_wait_done"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 D_WaitBlocked(t) ==         \* internal: wait_for_completion(...)
     /\ pc[t] = "d_wait_block" /\ completionDone
     /\ pc' = [pc EXCEPT ![t] = "d_wait_done"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 D_WaitDone(t) ==            \* internal (see D_WaitEnter)
     /\ pc[t] = "d_wait_done"
     /\ pc' = [pc EXCEPT ![t] = "d_trans"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 D_Trans(t) ==               \* internal: flush_reservations + start_transaction
     /\ pc[t] = "d_trans"
     /\ pc' = [pc EXCEPT ![t] = "d_clear_root"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 D_ClearRoot(t) ==           \* internal: qgroup.c:1403-1409, under qgroup_lock
     /\ pc[t] = "d_clear_root" /\ qgroupLock = NoTask
@@ -327,14 +365,15 @@ D_ClearRoot(t) ==           \* internal: qgroup.c:1403-1409, under qgroup_lock
     /\ pc' = [pc EXCEPT ![t] = "d_free_enter"]
     /\ UNCHANGED <<quotaEnabled, flagRescan, rescanRunning, completionDone,
                    workerQueued, workerStopped, qgroupLock, rescanLock,
-                   subvolSem, iterating, uafOccurred>>
+                   subvolSem, iterating, uafOccurred, rejectRescan>>
 
 D_FreeEnter(t) ==           \* observable: FreeQgroupConfig_Enter
     /\ pc[t] = "d_free_enter"
     /\ pc' = [pc EXCEPT ![t] = IF FixFreeHoldsQgroupLock THEN "d_free_lock" ELSE "d_free_do"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 D_FreeLock(t) ==            \* internal (fixed kernel): spin_lock(qgroup_lock)
     /\ pc[t] = "d_free_lock" /\ qgroupLock = NoTask
@@ -342,7 +381,7 @@ D_FreeLock(t) ==            \* internal (fixed kernel): spin_lock(qgroup_lock)
     /\ pc' = [pc EXCEPT ![t] = "d_free_do"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, rescanLock,
-                   subvolSem, iterating, uafOccurred>>
+                   subvolSem, iterating, uafOccurred, rejectRescan>>
 
 D_FreeDo(t) ==              \* internal: rb_erase + kfree of every qgroup record.
                             \* UAF iff another task holds a live iterator now.
@@ -353,21 +392,23 @@ D_FreeDo(t) ==              \* internal: rb_erase + kfree of every qgroup record
     /\ pc' = [pc EXCEPT ![t] = "d_free_done"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, rescanLock,
-                   subvolSem, iterating>>
+                   subvolSem, iterating, rejectRescan>>
 
 D_FreeDone(t) ==            \* observable: FreeQgroupConfig_Done
     /\ pc[t] = "d_free_done"
     /\ pc' = [pc EXCEPT ![t] = "d_clean"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 D_Clean(t) ==               \* internal: clean quota tree, del root, commit
     /\ pc[t] = "d_clean"
     /\ pc' = [pc EXCEPT ![t] = "d_done"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 QuotaDisableDone(t) ==      \* observable: QuotaDisable_Done
     /\ pc[t] = "d_done" /\ subvolSem = t
@@ -375,23 +416,39 @@ QuotaDisableDone(t) ==      \* observable: QuotaDisable_Done
     /\ pc' = [pc EXCEPT ![t] = "idle"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, iterating, uafOccurred>>
+                   rescanLock, iterating, uafOccurred, rejectRescan>>
 
 (***************************************************************************)
 (* btrfs_qgroup_rescan (the rescan ioctl) — NO subvol_sem.                 *)
 (***************************************************************************)
 
-QgroupRescanEnter(t) ==     \* observable: QgroupRescan_Enter
+R_IoctlCheck(t) ==          \* internal: btrfs_ioctl_quota_rescan (ioctl.c)
+                            \* returns -ENOTCONN before calling
+                            \* btrfs_qgroup_rescan unless
+                            \* btrfs_qgroup_enabled(), i.e. QUOTA_ENABLED is
+                            \* set. Unlocked check: the bit can be cleared
+                            \* again before the function is entered.
     /\ t \in UserTasks /\ pc[t] = "idle" /\ ~Closing
+    /\ quotaEnabled
+    /\ pc' = [pc EXCEPT ![t] = "r_ioctl"]
+    /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
+                   completionDone, workerQueued, workerStopped, qgroupLock,
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
+
+QgroupRescanEnter(t) ==     \* observable: QgroupRescan_Enter
+    /\ pc[t] = "r_ioctl"
     /\ pc' = [pc EXCEPT ![t] = "r_init"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 R_Init(t) ==                \* internal: qgroup_rescan_init(fs_info, 0, 1)
     /\ pc[t] = "r_init" /\ rescanLock = NoTask
-    /\ IF flagRescan \/ ~flagOn
-       THEN \* -EINPROGRESS or -ENOTCONN/-EBUSY
+    /\ IF flagRescan \/ rejectRescan \/ ~flagOn
+       THEN \* -EINPROGRESS (rescan flagged, or 7.4+ rejected while the
+            \* cleaner drops a subvolume) or -ENOTCONN/-EBUSY
             /\ pc' = [pc EXCEPT ![t] = "r_done"]
             /\ UNCHANGED <<flagRescan, completionDone>>
        ELSE /\ flagRescan' = TRUE
@@ -399,7 +456,7 @@ R_Init(t) ==                \* internal: qgroup_rescan_init(fs_info, 0, 1)
             /\ pc' = [pc EXCEPT ![t] = "r_commit"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, rescanRunning,
                    workerQueued, workerStopped, qgroupLock, rescanLock,
-                   subvolSem, iterating, uafOccurred>>
+                   subvolSem, iterating, uafOccurred, rejectRescan>>
 
 R_Commit(t) ==              \* internal: btrfs_commit_current_transaction —
                             \* the wide window with FLAG_RESCAN set but
@@ -408,14 +465,16 @@ R_Commit(t) ==              \* internal: btrfs_commit_current_transaction —
     /\ pc' = [pc EXCEPT ![t] = "r_zt_enter"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 R_ZTEnter(t) ==             \* observable: RescanZeroTracking_Enter
     /\ pc[t] = "r_zt_enter"
     /\ pc' = [pc EXCEPT ![t] = "r_zt_iter"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 R_ZTLock(t) ==              \* internal: spin_lock(qgroup_lock); start iterating
     /\ pc[t] = "r_zt_iter" /\ qgroupLock = NoTask /\ t \notin iterating
@@ -423,7 +482,7 @@ R_ZTLock(t) ==              \* internal: spin_lock(qgroup_lock); start iterating
     /\ iterating' = iterating \cup {t}
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, rescanLock,
-                   subvolSem, uafOccurred, pc>>
+                   subvolSem, uafOccurred, pc, rejectRescan>>
 
 R_ZTUnlock(t) ==            \* internal: iteration finished; spin_unlock
     /\ pc[t] = "r_zt_iter" /\ qgroupLock = t /\ t \in iterating
@@ -432,14 +491,15 @@ R_ZTUnlock(t) ==            \* internal: iteration finished; spin_unlock
     /\ pc' = [pc EXCEPT ![t] = "r_zt_done"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, rescanLock,
-                   subvolSem, uafOccurred>>
+                   subvolSem, uafOccurred, rejectRescan>>
 
 R_ZTDone(t) ==              \* observable: RescanZeroTracking_Done
     /\ pc[t] = "r_zt_done"
     /\ pc' = [pc EXCEPT ![t] = "r_queue"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 R_Queue(t) ==               \* internal: qgroup.c:4074-4087, under rescan_lock;
                             \* only queues if full accounting is still on
@@ -450,14 +510,15 @@ R_Queue(t) ==               \* internal: qgroup.c:4074-4087, under rescan_lock;
     /\ pc' = [pc EXCEPT ![t] = "r_done"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, completionDone,
                    workerStopped, qgroupLock, rescanLock, subvolSem,
-                   iterating, uafOccurred>>
+                   iterating, uafOccurred, rejectRescan>>
 
 QgroupRescanDone(t) ==      \* observable: QgroupRescan_Done
     /\ pc[t] = "r_done"
     /\ pc' = [pc EXCEPT ![t] = "idle"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 (***************************************************************************)
 (* Standalone btrfs_qgroup_wait_for_completion (the rescan-wait ioctl:     *)
@@ -469,28 +530,32 @@ UserWaitEnter(t) ==         \* observable: WaitRescanCompletion_Enter
     /\ pc' = [pc EXCEPT ![t] = "u_wait_read"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 U_WaitRead(t) ==            \* internal
     /\ pc[t] = "u_wait_read" /\ rescanLock = NoTask
     /\ pc' = [pc EXCEPT ![t] = IF rescanRunning THEN "u_wait_block" ELSE "u_wait_done"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 U_WaitBlocked(t) ==         \* internal
     /\ pc[t] = "u_wait_block" /\ completionDone
     /\ pc' = [pc EXCEPT ![t] = "u_wait_done"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 UserWaitDone(t) ==          \* observable: WaitRescanCompletion_Done
     /\ pc[t] = "u_wait_done"
     /\ pc' = [pc EXCEPT ![t] = "idle"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 (***************************************************************************)
 (* close_ctree (unmount): wait_for_completion, then free_qgroup_config,    *)
@@ -503,38 +568,44 @@ UserWaitDone(t) ==          \* observable: WaitRescanCompletion_Done
 UmountBegin(t) ==           \* observable: WaitRescanCompletion_Enter
     /\ t \in UserTasks /\ pc[t] = "idle"
     /\ \A t2 \in UserTasks \ {t} : pc[t2] = "idle"
+    /\ pc[Cleaner] = "c_idle"   \* close_ctree parks the cleaner first
     /\ pc' = [pc EXCEPT ![t] = "m_wait_read"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 M_WaitRead(t) ==            \* internal: read rescan_running under rescan_lock
     /\ pc[t] = "m_wait_read" /\ rescanLock = NoTask
     /\ pc' = [pc EXCEPT ![t] = IF rescanRunning THEN "m_wait_block" ELSE "m_wait_done"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 M_WaitBlocked(t) ==         \* internal: wait_for_completion(...)
     /\ pc[t] = "m_wait_block" /\ completionDone
     /\ pc' = [pc EXCEPT ![t] = "m_wait_done"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 M_WaitDone(t) ==            \* observable: WaitRescanCompletion_Done
     /\ pc[t] = "m_wait_done"
     /\ pc' = [pc EXCEPT ![t] = "m_free_enter"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 M_FreeEnter(t) ==           \* observable: FreeQgroupConfig_Enter
     /\ pc[t] = "m_free_enter"
     /\ pc' = [pc EXCEPT ![t] = IF FixFreeHoldsQgroupLock THEN "m_free_lock" ELSE "m_free_do"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
-                   rescanLock, subvolSem, iterating, uafOccurred>>
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
 
 M_FreeLock(t) ==            \* internal (fixed kernel): spin_lock(qgroup_lock)
     /\ pc[t] = "m_free_lock" /\ qgroupLock = NoTask
@@ -542,7 +613,7 @@ M_FreeLock(t) ==            \* internal (fixed kernel): spin_lock(qgroup_lock)
     /\ pc' = [pc EXCEPT ![t] = "m_free_do"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, rescanLock,
-                   subvolSem, iterating, uafOccurred>>
+                   subvolSem, iterating, uafOccurred, rejectRescan>>
 
 M_FreeDo(t) ==              \* internal: same UAF emergence rule as D_FreeDo
     /\ pc[t] = "m_free_do"
@@ -552,7 +623,7 @@ M_FreeDo(t) ==              \* internal: same UAF emergence rule as D_FreeDo
     /\ pc' = [pc EXCEPT ![t] = "m_free_done"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, rescanLock,
-                   subvolSem, iterating>>
+                   subvolSem, iterating, rejectRescan>>
 
 M_FreeDone(t) ==            \* observable: FreeQgroupConfig_Done. Also folds
                             \* in the teardown: the fs_info is destroyed and
@@ -569,7 +640,7 @@ M_FreeDone(t) ==            \* observable: FreeQgroupConfig_Done. Also folds
     /\ workerQueued' = FALSE
     /\ pc' = [pc EXCEPT ![t] = "idle"]
     /\ UNCHANGED <<workerStopped, qgroupLock, rescanLock, subvolSem,
-                   iterating, uafOccurred>>
+                   iterating, uafOccurred, rejectRescan>>
 
 (***************************************************************************)
 (* btrfs_qgroup_rescan_worker                                              *)
@@ -581,7 +652,7 @@ WorkerStart ==              \* observable: RescanWorker_Enter
     /\ pc' = [pc EXCEPT ![Worker] = "w_run"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerStopped, qgroupLock, rescanLock,
-                   subvolSem, iterating, uafOccurred>>
+                   subvolSem, iterating, uafOccurred, rejectRescan>>
 
 W_ScanLock ==               \* internal: qgroup_rescan_leaf takes qgroup_lock
                             \* and walks the qgroup rb-tree (find_qgroup_rb,
@@ -595,7 +666,7 @@ W_ScanLock ==               \* internal: qgroup_rescan_leaf takes qgroup_lock
     /\ pc' = [pc EXCEPT ![Worker] = "w_scan"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, rescanLock,
-                   subvolSem, uafOccurred>>
+                   subvolSem, uafOccurred, rejectRescan>>
 
 W_ScanUnlock ==             \* internal: leaf done; spin_unlock. Loops back to
                             \* w_run (the worker scans many leaves) or exits.
@@ -605,7 +676,7 @@ W_ScanUnlock ==             \* internal: leaf done; spin_unlock. Loops back to
     /\ pc' = [pc EXCEPT ![Worker] = "w_run"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, rescanLock,
-                   subvolSem, uafOccurred>>
+                   subvolSem, uafOccurred, rejectRescan>>
 
 W_ExitLoop ==               \* internal: scan loop exits; `stopped` is
                             \* rescan_should_stop() = !quotaEnabled or the
@@ -615,7 +686,7 @@ W_ExitLoop ==               \* internal: scan loop exits; `stopped` is
     /\ pc' = [pc EXCEPT ![Worker] = "w_finish"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, qgroupLock, rescanLock,
-                   subvolSem, iterating, uafOccurred>>
+                   subvolSem, iterating, uafOccurred, rejectRescan>>
 
 W_Finish ==                 \* internal: qgroup.c:3925-3940 under rescan_lock
     /\ pc[Worker] = "w_finish" /\ rescanLock = NoTask
@@ -625,11 +696,38 @@ W_Finish ==                 \* internal: qgroup.c:3925-3940 under rescan_lock
     /\ pc' = [pc EXCEPT ![Worker] = "w_exit"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, workerQueued,
                    workerStopped, qgroupLock, rescanLock, subvolSem,
-                   iterating, uafOccurred>>
+                   iterating, uafOccurred, rejectRescan>>
 
 WorkerDone ==               \* observable: RescanWorker_Done
     /\ pc[Worker] = "w_exit"
     /\ pc' = [pc EXCEPT ![Worker] = "w_idle"]
+    /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
+                   completionDone, workerQueued, workerStopped, qgroupLock,
+                   rescanLock, subvolSem, iterating, uafOccurred,
+                   rejectRescan>>
+
+(***************************************************************************)
+(* cleaner_kthread (disk-io.c): around btrfs_clean_one_deleted_snapshot it *)
+(* sets and clears BTRFS_QGROUP_RUNTIME_BIT_REJECT_RESCAN (7.4+), holding  *)
+(* cleaner_mutex. The set_bit/clear_bit sit immediately outside the call,  *)
+(* so they are folded into the function's entry/exit events. On a kernel   *)
+(* without the bit the function still runs (and is traced) but has no      *)
+(* effect on the qgroup lifecycle.                                         *)
+(***************************************************************************)
+
+CleanerDropEnter ==         \* observable: CleanDeletedSnapshot_Enter
+    /\ pc[Cleaner] = "c_idle" /\ ~Closing
+    /\ \A t \in UserTasks : pc[t] \notin DStates      \* cleaner_mutex
+    /\ rejectRescan' = RejectRescanBit
+    /\ pc' = [pc EXCEPT ![Cleaner] = "c_drop"]
+    /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
+                   completionDone, workerQueued, workerStopped, qgroupLock,
+                   rescanLock, subvolSem, iterating, uafOccurred>>
+
+CleanerDropDone ==          \* observable: CleanDeletedSnapshot_Done
+    /\ pc[Cleaner] = "c_drop"
+    /\ rejectRescan' = FALSE
+    /\ pc' = [pc EXCEPT ![Cleaner] = "c_idle"]
     /\ UNCHANGED <<quotaRoot, quotaEnabled, flagOn, flagRescan, rescanRunning,
                    completionDone, workerQueued, workerStopped, qgroupLock,
                    rescanLock, subvolSem, iterating, uafOccurred>>
@@ -653,6 +751,8 @@ Observable(t, a) ==
       [] a = "FreeQgroupConfig_Done"      -> D_FreeDone(t) \/ M_FreeDone(t)
       [] a = "RescanWorker_Enter"         -> WorkerStart
       [] a = "RescanWorker_Done"          -> WorkerDone
+      [] a = "CleanDeletedSnapshot_Enter" -> CleanerDropEnter
+      [] a = "CleanDeletedSnapshot_Done"  -> CleanerDropDone
       [] OTHER                            -> FALSE
 
 Internal ==
@@ -662,6 +762,7 @@ Internal ==
         \/ D_Check(t) \/ D_ClearEnabled(t) \/ D_WaitEnter(t) \/ D_WaitRead(t)
         \/ D_WaitBlocked(t) \/ D_WaitDone(t) \/ D_Trans(t) \/ D_ClearRoot(t)
         \/ D_FreeLock(t) \/ D_FreeDo(t) \/ D_Clean(t)
+        \/ R_IoctlCheck(t)
         \/ R_Init(t) \/ R_Commit(t) \/ R_ZTLock(t) \/ R_ZTUnlock(t) \/ R_Queue(t)
         \/ U_WaitRead(t) \/ U_WaitBlocked(t)
         \/ M_WaitRead(t) \/ M_WaitBlocked(t) \/ M_FreeLock(t) \/ M_FreeDo(t)
@@ -673,7 +774,8 @@ ObservableNames == {"QuotaEnable_Enter", "QuotaEnable_Done",
                     "RescanZeroTracking_Enter", "RescanZeroTracking_Done",
                     "WaitRescanCompletion_Enter", "WaitRescanCompletion_Done",
                     "FreeQgroupConfig_Enter", "FreeQgroupConfig_Done",
-                    "RescanWorker_Enter", "RescanWorker_Done"}
+                    "RescanWorker_Enter", "RescanWorker_Done",
+                    "CleanDeletedSnapshot_Enter", "CleanDeletedSnapshot_Done"}
 
 Next ==
     \/ Internal
@@ -704,5 +806,25 @@ NoUAF == ~uafOccurred
 NoWorkerRaceWithFree ==
     ~(Worker \in iterating /\
       \E t \in UserTasks : pc[t] \in {"d_free_do", "m_free_do"})
+
+(***************************************************************************)
+(* Liveness-flavored safety check for the 7.4 flag handling. FLAG_RESCAN   *)
+(* means "a rescan is in progress": someone is between rescan_init and     *)
+(* queueing the worker, or the worker is queued/running. If the system is  *)
+(* fully quiescent with quota ON and the flag still set, no worker will    *)
+(* ever clear it, and every later rescan_init returns -EINPROGRESS: the    *)
+(* flag is stuck until unmount.                                            *)
+(*                                                                         *)
+(* RejectRescanBit = FALSE (7.1): holds — E_Create's flag overwrite clears *)
+(*   the stale bit a disable-paused worker leaves behind.                  *)
+(* RejectRescanBit = TRUE (7.4, 27a895d6ec8d): violated — enable only      *)
+(*   sets BIT_ON, disable deliberately leaves the RESCAN bit alone, and a  *)
+(*   worker stopped by disable does not clear it either.                   *)
+(***************************************************************************)
+Quiescent ==
+    /\ \A t \in UserTasks : pc[t] = "idle"
+    /\ pc[Worker] = "w_idle" /\ ~workerQueued /\ ~rescanRunning
+
+NoStuckRescanFlag == ~(Quiescent /\ flagOn /\ quotaEnabled /\ flagRescan)
 
 ================================================================================

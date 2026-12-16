@@ -52,6 +52,9 @@ InternalOf(t) ==
          \/ D_Check(t) \/ D_ClearEnabled(t) \/ D_WaitEnter(t) \/ D_WaitRead(t)
          \/ D_WaitBlocked(t) \/ D_WaitDone(t) \/ D_Trans(t) \/ D_ClearRoot(t)
          \/ D_FreeLock(t) \/ D_FreeDo(t) \/ D_Clean(t)
+         \* R_IoctlCheck moves an idle task toward a rescan; if the task's
+         \* next event is something else that branch simply dies
+         \/ R_IoctlCheck(t)
          \/ R_Init(t) \/ R_Commit(t) \/ R_ZTLock(t) \/ R_ZTUnlock(t) \/ R_Queue(t)
          \* standalone wait / unmount: only the mid-operation internals —
          \* their entry points (UserWaitEnter, UmountBegin) are observable,
@@ -59,6 +62,8 @@ InternalOf(t) ==
          \/ U_WaitRead(t) \/ U_WaitBlocked(t)
          \/ M_WaitRead(t) \/ M_WaitBlocked(t) \/ M_FreeLock(t) \/ M_FreeDo(t))
     \/ (t = Worker) /\ (W_ScanLock \/ W_ScanUnlock \/ W_ExitLoop \/ W_Finish)
+    \* the cleaner has no internal steps: its REJECT_RESCAN set/clear are
+    \* folded into its two observable events
 
 \* Anticipatory cross-task steps — handoffs whose effect precedes the
 \* handing task's next observable event. Two exist in this protocol:

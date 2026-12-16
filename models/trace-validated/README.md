@@ -18,14 +18,15 @@ kernel is then checked by replaying an actual bpftrace trace against it.
 | `BtrfsQgroupLifecycle.tla` | The model: enable / disable / rescan / worker state machine, extracted from `fs/btrfs/qgroup.c` + `ioctl.c` (7.1-rc7). Actions named to match the bpftrace events. |
 | `BtrfsQgroupLifecycle_{buggy,fixed}.cfg` | The same model with `FixFreeHoldsQgroupLock` FALSE/TRUE — the one line the CVE-2025-39759 fix changed. |
 | `BtrfsQgroupLifecycle_workerrace.cfg` | Reachability witness: the rescan worker is a second UAF victim (see below). |
+| `BtrfsQgroupLifecycle_stuckflag.cfg` | Regression witness: v7.4-rc1 leaves FLAG_RESCAN stuck after a disable-paused rescan (see "Kernel versions"). |
 | `BtrfsQgroupTrace.tla` + `validate-trace.sh` | Trace validation: replays a real kernel trace and checks it is an accepted behavior of the model. |
 
 ## Part 1 — model checking (does the bug emerge?)
 
 ```bash
 DIR=models/trace-validated
-run() { docker run --rm -v ~/qemu-btrfs/tlc:/tlc:ro -v "$PWD/$DIR":/spec -w /spec \
-    btrfs-trace:latest java -cp /tlc/tla2tools.jar tlc2.TLC \
+run() { bash qemu/box.sh -v ~/qemu-btrfs/tlc:/tlc:ro -v "$PWD/$DIR":/spec -w /spec -- \
+    java -cp /tlc/tla2tools.jar tlc2.TLC -metadir /tmp/tlc-states \
     -workers 8 -config "$1" BtrfsQgroupLifecycle.tla; }
 
 run BtrfsQgroupLifecycle_buggy.cfg   # => Invariant NoUAF is violated (22-step counterexample)
@@ -45,7 +46,8 @@ u2: btrfs_qgroup_rescan ... qgroup_rescan_zero_tracking is iterating the
 ```
 
 With `FixFreeHoldsQgroupLock = TRUE` the free loop takes `qgroup_lock`, which
-excludes it against the iterator, and NoUAF holds across all 74k states.
+excludes it against the iterator, and NoUAF holds across all 12.6k states
+(7.4 semantics; 117k with `RejectRescanBit = FALSE`).
 
 ### The worker is a second victim (`_workerrace.cfg`)
 
@@ -67,6 +69,26 @@ the **worker's** iterator, not the ioctl's. Same root cause (the early
 `wait_for_completion` return), second blast site. Flip the constant to
 `TRUE` and it holds: the fix guards the *tree*, so one lock covers both
 victims — which is exactly why the real one-line fix is sufficient.
+
+### Kernel versions (`RejectRescanBit`)
+
+The model covers two kernels, selected by one constant:
+
+- `FALSE`: 7.1-rc7, where the model was first built.
+- `TRUE`: v7.4-rc1 and later, after commit 27a895d6ec8d ("btrfs: reject new
+  qgroup rescan during subvolume dropping"). The cleaner kthread sets
+  `REJECT_RESCAN` around `btrfs_clean_one_deleted_snapshot`, during which
+  `qgroup_rescan_init` returns -EINPROGRESS; and `btrfs_quota_enable` sets
+  only the ON bit instead of overwriting `qgroup_flags`.
+
+The lifecycle configs use `TRUE`. Trace replay picks the value from the
+kernel version in the `dmesg.txt` beside the trace (`REJECT_RESCAN=0|1`
+overrides).
+
+Updating the model for 7.4 exposed a kernel regression, which
+`_stuckflag.cfg` witnesses and `workloads/qgroup-stuck-rescan/repro.sh`
+reproduces on a real kernel: see
+`findings/2026-12-qgroup-stuck-rescan-flag.md`.
 
 ## Part 2 — trace validation (is the model faithful?)
 
@@ -232,6 +254,19 @@ And the full `-g qgroup` group run (36 tests) taught one more:
    SIMPLE_MODE; see the comment on that action for the deliberate
    over-approximation.)
 
+And the first 7.4-rc6 trace taught three more:
+
+9. **A rescan can be rejected with nothing running**: the cleaner's
+   `REJECT_RESCAN` window (above). The tracer now emits
+   `CleanDeletedSnapshot_Enter/_Done` so the rejection has a visible cause;
+   the model has a `cleaner` task.
+10. **Enable no longer clears a stale `FLAG_RESCAN`** in 7.4 (lesson 4 is
+    7.1-only), which is the regression above.
+11. **The rescan ioctl checks `btrfs_qgroup_enabled()` before calling
+    `btrfs_qgroup_rescan`** (`R_IoctlCheck`), so a rescan cannot be entered
+    while enable has set FLAG_ON but not yet QUOTA_ENABLED, unless the
+    check raced.
+
 Traces also carry an `"fs"` field now (the fs_info pointer): xfstests
 mounts several btrfs filesystems at once (TEST_DEV + scratch, and each
 re-mkfs is a fresh fs_info — one 36-test group run produced 51 quota-active
@@ -246,7 +281,7 @@ and all 51 quota-active filesystem incarnations of the full xfstests
 
 ## Requirements
 
-- `btrfs-trace:latest` docker image (has Java; see `qemu/README.md`)
+- the rootfs from `qemu/build-rootfs.sh` (has Java; see `qemu/README.md`)
 - `~/qemu-btrfs/tlc/tla2tools.jar` (TLC 2.19+):
   `curl -L -o ~/qemu-btrfs/tlc/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar`
 

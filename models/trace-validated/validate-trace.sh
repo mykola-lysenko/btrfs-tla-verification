@@ -19,9 +19,10 @@ REPO="$(dirname "$(dirname "$DIR")")"
 TLC_JAR="${TLC_JAR:-$HOME/qemu-btrfs/tlc/tla2tools.jar}"
 BOX="$REPO/qemu/box.sh"
 
-# TRACE_FS selects one filesystem's event group (see trace_to_tla.py --fs)
+# TRACE_FS selects one filesystem's event group (see trace_to_tla.py --fs);
+# REJECT_RESCAN=0|1 overrides the kernel-version detection (--reject-rescan)
 python3 "$REPO/tracing/trace_to_tla.py" "$TRACE" -o "$DIR" --max-events "$MAX" \
-        ${TRACE_FS:+--fs "$TRACE_FS"}
+        ${TRACE_FS:+--fs "$TRACE_FS"} ${REJECT_RESCAN:+--reject-rescan "$REJECT_RESCAN"}
 
 # -deadlock DISABLES TLC's deadlock check. Necessary: observable events can
 # be ambiguous (WaitRescanCompletion_Enter is both the rescan-wait ioctl and
