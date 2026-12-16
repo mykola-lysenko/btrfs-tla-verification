@@ -71,7 +71,7 @@ Results land in `workloads/results/xfstests_<TS>/`: `trace.jsonl` (the merged
 trace across all tests in the run — note each test remounts, so expect
 mount-path transitions like rescan-resume), `xfstests/` (per-test results,
 `check.log`, dmesg), and `check-exit.txt`. Feed the trace to
-`models/trace-validated/validate-trace.sh` (with `COVERAGE=1 PROBES=1`) — a
+`models/trace-validated/validate-trace.sh qgroup` (with `COVERAGE=1 PROBES=1`) — a
 divergence on an xfstests trace is refinement input, not necessarily a bug.
 `XFSTESTS_TIMEOUT` (default 3600s) hard-caps a hung `./check`.
 

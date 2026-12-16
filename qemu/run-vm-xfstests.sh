@@ -6,7 +6,7 @@
 # and quota groups are pre-built adversarial workloads — historical race
 # reproducers — for the trace-validated models. The trace lands in
 # workloads/results/xfstests_<TS>/ alongside the per-test xfstests results,
-# ready for models/trace-validated/validate-trace.sh.
+# ready for models/trace-validated/validate-trace.sh qgroup.
 #
 # Usage:
 #   bash run-vm-xfstests.sh <check args...>

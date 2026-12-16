@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Generate guaranteed-illegal mutants of a qgroup trace (negative validation).
+"""Generate guaranteed-illegal mutants of a kernel trace (negative validation).
 
 Trace replay (validate-trace.sh) proves the model ACCEPTS real kernel
 behavior; by itself that is one-sided — a model that allows everything also
 passes. This tool generates mutant traces that violate per-task program
-order or the queue->worker causality, i.e. orderings the real kernel cannot
+order or a declared cause->effect pairing, i.e. orderings the real kernel cannot
 produce. A faithful model must REJECT every one of them; a mutant that
 survives (is accepted) exposes the model as too permissive at that point.
 
@@ -12,9 +12,11 @@ Operators (all guaranteed-illegal by construction):
   swap_same_task  swap two consecutive events of one task (program order)
   drop_enter      drop an *_Enter whose task has a later event
   dup_done        duplicate a *_Done event (task pc is already past it)
-  early_worker    move the k-th RescanWorker_Enter before the k-th
-                  RescanZeroTracking_Enter (pigeonhole: more worker starts
-                  than possible queue events in that prefix)
+  early_effect    for each pair in the manifest's mutation.causal_pairs,
+                  move the k-th effect event before the k-th cause event
+                  (pigeonhole: each effect needs its own earlier cause, and
+                  that prefix holds only k-1 of them). qgroup: a rescan
+                  worker start before the zero-tracking that queues it.
 
 Deliberately NOT mutated: cross-task swaps of independent events — those
 are usually legal alternative interleavings the model SHOULD accept.
@@ -25,7 +27,8 @@ emitted as controls (must be ACCEPTED — guards against truncation causing
 false kills).
 
 Usage:
-  mutate_trace.py trace.jsonl -o OUTDIR [--per-op N] [--pad N]
+  mutate_trace.py <subsys> trace.jsonl[.gz] -o OUTDIR [--per-op N] [--pad N]
+                  [--group G]
 
 Writes OUTDIR/<name>.jsonl and OUTDIR/manifest.tsv:
   name  operator  expect  must_diverge_by  n_events  detail
@@ -36,27 +39,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from trace_to_tla import OBSERVABLE, WORKER_ACTIONS  # noqa: E402
+import tracelib  # noqa: E402
 
-
-def load(path):
-    events = []
-    for line in open(path, errors="replace"):
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            e = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if e.get("action") in OBSERVABLE:
-            events.append(e)
-    events.sort(key=lambda e: e.get("ts", 0))
-    return events
-
-
-def task_of(e):
-    return "worker" if e["action"] in WORKER_ACTIONS else f"t{e['tid']}"
+task_of = None   # set in main() from the manifest
 
 
 def spread(candidates, n):
@@ -108,30 +93,31 @@ def gen_dup_done(events, n):
                f"duplicate {task_of(events[i])} {events[i]['action']} at {i}")
 
 
-def gen_early_worker(events, n):
-    """Move the k-th RescanWorker_Enter before the k-th ZeroTracking_Enter.
+def gen_early_effect(cause, effect):
+    """Move the k-th `effect` event before the k-th `cause` event.
 
-    The k-th zero-tracking has at most k-1 completed queue events before it,
-    so a prefix that ends there cannot explain a k-th worker start.
+    Each effect needs a distinct earlier cause; the prefix that ends just
+    before the k-th cause holds at most k-1 of them, so it cannot explain a
+    k-th effect.
     """
-    w_enters = [i for i, e in enumerate(events) if e["action"] == "RescanWorker_Enter"]
-    zt_enters = [i for i, e in enumerate(events)
-                 if e["action"] == "RescanZeroTracking_Enter"]
-    cands = [(k, w, zt_enters[k]) for k, w in enumerate(w_enters)
-             if k < len(zt_enters) and zt_enters[k] < w]
-    for k, w, dest in spread(cands, n):
-        ev = events[w]
-        mutated = events[:dest] + [ev] + [e for e in events[dest:] if e is not ev]
-        yield (mutated, w + 1,
-               f"move RescanWorker_Enter #{k + 1} from {w} to before "
-               f"RescanZeroTracking_Enter #{k + 1} at {dest}")
+    def gen(events, n):
+        effects = [i for i, e in enumerate(events) if e["action"] == effect]
+        causes = [i for i, e in enumerate(events) if e["action"] == cause]
+        cands = [(k, w, causes[k]) for k, w in enumerate(effects)
+                 if k < len(causes) and causes[k] < w]
+        for k, w, dest in spread(cands, n):
+            ev = events[w]
+            mutated = events[:dest] + [ev] + [e for e in events[dest:] if e is not ev]
+            yield (mutated, w + 1,
+                   f"move {effect} #{k + 1} from {w} to before "
+                   f"{cause} #{k + 1} at {dest}")
+    return gen
 
 
 OPERATORS = [
     ("swap_same_task", gen_swap_same_task),
     ("drop_enter", gen_drop_enter),
     ("dup_done", gen_dup_done),
-    ("early_worker", gen_early_worker),
 ]
 
 
@@ -146,14 +132,30 @@ def write_mutant(outdir, name, events):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("subsys")
     ap.add_argument("trace")
     ap.add_argument("-o", "--outdir", required=True)
-    ap.add_argument("--per-op", type=int, default=6)
+    ap.add_argument("--root", default=None)
+    ap.add_argument("--group", default=None)
+    ap.add_argument("--per-op", type=int, default=None)
     ap.add_argument("--pad", type=int, default=10,
                     help="events kept after the guaranteed-divergence point")
     args = ap.parse_args()
 
-    events = load(args.trace)
+    global task_of
+    man = tracelib.load_manifest(args.subsys, args.root)
+    task_of = tracelib.task_mapper(man)
+    mut = man.get("mutation", {})
+    per_op = args.per_op or mut.get("per_op", 6)
+    operators = list(OPERATORS)
+    pairs = mut.get("causal_pairs", [])
+    for p in pairs:
+        suffix = "" if len(pairs) == 1 else f"_{p['effect']}"
+        operators.append((f"early_effect{suffix}", gen_early_effect(p["cause"], p["effect"])))
+
+    events, _ = tracelib.load_events(args.trace, man)
+    events = tracelib.select_group(events, man, args.group, log=lambda *_: None)
+    events.sort(key=lambda e: e.get("ts", 0))
     if len(events) < 20:
         sys.exit(f"only {len(events)} observable events in {args.trace}")
     outdir = Path(args.outdir)
@@ -167,8 +169,8 @@ def main():
         rows.append((f"control_{label}", "control", "ACCEPT", "-", cut,
                      f"unmutated prefix of {cut} events"))
 
-    for op_name, gen in OPERATORS:
-        for k, (mutated, diverge_by, detail) in enumerate(gen(events, args.per_op)):
+    for op_name, gen in operators:
+        for k, (mutated, diverge_by, detail) in enumerate(gen(events, per_op)):
             cut = min(len(mutated), diverge_by + 1 + args.pad)
             name = f"{op_name}_{k}"
             write_mutant(outdir, name, mutated[:cut])

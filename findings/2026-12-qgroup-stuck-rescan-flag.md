@@ -43,7 +43,7 @@ the mount resumes the scan, the flag clears and usage is computed (tested).
   no further scan messages, 3/3 rescans fail with EINPROGRESS, toplevel
   0.00B. Control on 7.1-rc7 with the same script: scan completes after the
   re-enable, rescans start, toplevel 14.42MiB.
-- Model: `models/trace-validated/BtrfsQgroupLifecycle_stuckflag.cfg`.
+- Model: `models/trace-validated/qgroup/BtrfsQgroupLifecycle_stuckflag.cfg`.
   `NoStuckRescanFlag` is violated with `RejectRescanBit = TRUE` (36-step
   trail: enable, disable pausing the worker, enable) and holds with
   `FALSE`.
