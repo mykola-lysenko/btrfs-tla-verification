@@ -17,6 +17,10 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(dirname "$(dirname "$DIR")")"
 MUTDIR="$(mktemp -d)"
 
+# Mutants must replay under the same kernel semantics as the original:
+# trace_to_tla.py picks them from the dmesg.txt beside the trace.
+[ -f "$(dirname "$TRACE")/dmesg.txt" ] && cp "$(dirname "$TRACE")/dmesg.txt" "$MUTDIR/"
+
 python3 "$REPO/tracing/mutate_trace.py" "$TRACE" -o "$MUTDIR" --per-op "$PER_OP"
 echo
 
