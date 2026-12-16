@@ -1,9 +1,9 @@
 {
  "subsystem": "balance",
  "pass": true,
- "date": "2026-12-16T22:13:21Z",
- "commit": "78d2dc5e696270a1b8bb5d2c787cc2c1aedf93c7",
- "worktree_dirty": true,
+ "date": "2026-12-17T22:44:52Z",
+ "commit": "38a2ddebe94d555cecbd8481174b1f85a57ae5c8",
+ "worktree_dirty": false,
  "checks": {
   "parse": {
    "pass": true,
@@ -111,7 +111,7 @@
    "pass": true,
    "branch": "auto/balance",
    "base": "origin/master",
-   "merge_base": "78d2dc5e696270a1b8bb5d2c787cc2c1aedf93c7",
+   "merge_base": "c6f9231b1344430f3bb391d7898c7163e760e1ca",
    "files_changed": 22,
    "protected_touched": [],
    "infra_branch": false

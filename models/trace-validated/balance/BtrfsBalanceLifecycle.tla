@@ -33,7 +33,18 @@
 (*     resize, the reclaim worker) and the read-only test in cancel        *)
 (*     (volumes.c:5329).                                                   *)
 (*   - Errors of __btrfs_balance other than -ECANCELED, a fatal signal,    *)
-(*     and argument validation failures in btrfs_balance (5001-5093).      *)
+(*     argument validation failures in btrfs_balance (5001-5093) and a     *)
+(*     failing insert_balance_item (5095-5097). On a resume the last two   *)
+(*     are further routes into reset_balance_state through out:.           *)
+(*   - fs_info->reloc_cancel_req, the third term of                        *)
+(*     btrfs_should_cancel_balance (relocation.c:2885-2887). It is raised  *)
+(*     only by the cancel of a device shrink or removal (ioctl.c:1028).    *)
+(*   - The exits of btrfs_ioctl_balance before and around the dispatch:    *)
+(*     -EPERM, mnt_want_write_file and memdup_user failing (ioctl.c:       *)
+(*     3517-3529, before the exclusive operation is tried), unknown flags  *)
+(*     (3552-3554) and -ENOMEM (3562-3566). BalanceIoctl_Done carries no   *)
+(*     return class, so a trace of such a call replays as one of the       *)
+(*     modelled no-event exits; which one is not checked.                  *)
 (*   - The on-disk balance item. It exists exactly while balance_ctl is    *)
 (*     set, so insert_balance_item's -EEXIST is "balance_ctl was set".     *)
 (*                                                                         *)
@@ -47,6 +58,22 @@
 (* trips ASSERT(exclusive_operation == BTRFS_EXCLOP_BALANCE_PAUSED) in     *)
 (* btrfs_exclop_balance (fs.c:244). No action sets a "bug" flag: the       *)
 (* invariants below state the kernel's own BUG_ONs and ASSERTs.            *)
+(*                                                                         *)
+(* Why some steps with a probe-able symbol are internal:                   *)
+(*   - btrfs_exclop_start and btrfs_exclop_finish (fs.c:177, 221) are      *)
+(*     symbols, but every exclusive operation and the background reclaim   *)
+(*     worker (block-group.c:2109) call them, and btrfs_exclop_finish has  *)
+(*     no argument that says whose operation ends. Their events would have *)
+(*     to be filtered by caller. So the five actions that write exclop     *)
+(*     through them are internal, including BI_OutExclopFinish, the one    *)
+(*     write made without the mutex; replay does not check where it falls. *)
+(*   - btrfs_update_ioctl_balance_args (called at volumes.c:5149, between  *)
+(*     the clear_bit and the cleanup decision) is also the body of the     *)
+(*     progress ioctl, and insert_balance_item exists only as an .isra     *)
+(*     clone. Neither is traced.                                           *)
+(*   - The mutex operations, the wait_events and the atomic counters have  *)
+(*     no probe point of their own, and __btrfs_balance is inlined into    *)
+(*     btrfs_balance.                                                      *)
 (*                                                                         *)
 (* Observable actions carry the names emitted by                           *)
 (* tracing/bpftrace/btrfs_balance.bt; BtrfsBalanceTrace.tla replays real   *)
@@ -442,7 +469,8 @@ BalanceIoctlDone(t) ==
 
 PauseEnter(t) ==
     \* observable: PauseBalance_Enter. Callers: the BALANCE_CTL ioctl
-    \* (ioctl.c:3607) and close_ctree (disk-io.c:4411).
+    \* (ioctl.c:3607), close_ctree (disk-io.c:4411) and remount read-only
+    \* (super.c:1378; remount is not modelled).
     /\ pc[t] = "idle"
     /\ pc' = [pc EXCEPT ![t] = "p_check"]
     /\ UNCHANGED <<mutex, ctl, running, pauseReq, cancelReq, exclop,

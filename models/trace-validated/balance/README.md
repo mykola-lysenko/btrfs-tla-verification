@@ -10,7 +10,7 @@ the manifest format are described in [`../README.md`](../README.md);
 | File | Role |
 |---|---|
 | `BtrfsBalanceLifecycle.tla` | The model: 46 actions over `balance_mutex`, `balance_ctl`, `BALANCE_RUNNING`, the two request counters and the exclusive operation. |
-| `BtrfsBalanceLifecycle_{buggy,fixed}.cfg` | `FixCleanupUnlessPaused` FALSE / TRUE: the predicate b19c98f237cd replaced. |
+| `BtrfsBalanceLifecycle_{buggy,fixed}.cfg` | `FixCleanupUnlessPaused` FALSE / TRUE: the predicate b19c98f237cd replaced. The buggy one is the current kernel with that test put back, not the 2023 kernel as a whole. |
 | `BtrfsBalanceLifecycle_resumereset.cfg` | Witness on the fixed kernel: a resume can delete the balance it was asked to continue. |
 | `BtrfsBalanceTrace.tla`, `.cfg`, `_probe_*.cfg` | Trace replay and two window probes. |
 
@@ -135,5 +135,9 @@ and the golden trace contains it twice. Write-up:
   other than `-ECANCELED`. A trace with a remount will diverge at the
   kthread's `Balance_Enter`.
 - **One kernel, one workload.** No xfstests trace was replayed.
+- **The balance ioctl's return value is not in the trace.**
+  `BalanceIoctl_Done` has no return class, so a call that fails without
+  reaching `btrfs_balance` replays as any of the modelled exits that emit
+  no event, and the model's choice among them is not checked.
 - **`cancel` on a read-only filesystem** (`-EROFS`, `volumes.c:5329`) is
   not modelled; the tracer would report it as `CancelBalance_Done`.
