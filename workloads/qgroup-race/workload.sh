@@ -30,7 +30,7 @@
 #      window instead of one fixed ordering.
 #
 # Run under the kprobe tracer (btrfs_qgroup.bt) + validate the trace:
-#   PROBES=1 bash models/trace-validated/validate-trace.sh <trace> --fs <id>
+#   TRACE_GROUP=<id> PROBES=1 bash models/trace-validated/validate-trace.sh qgroup <trace>
 # The cve_window / free_vs_iter probes flip to ENTERED if we hit it.
 #
 # Usage: bash workload.sh <mount> [duration_secs]
