@@ -7,6 +7,7 @@ passes**, and not before; nothing else in this repository decides that.
 | Subsystem | What it covers | Status |
 |---|---|---|
 | [`qgroup/`](qgroup/README.md) | Quota enable / disable / rescan / unmount. CVE-2025-39759 emerges from the pre-fix config; so does a v7.4 regression. | gate passes |
+| [`balance/`](balance/README.md) | Balance start / pause / resume / cancel. The race fixed by b19c98f237cd emerges from the pre-fix config. | gate passes |
 
 ## What makes a model trace-validated
 

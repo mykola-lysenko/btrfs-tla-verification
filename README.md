@@ -10,6 +10,7 @@ kernel cannot produce are rejected.
 | Subsystem | Result | Gate |
 |---|---|---|
 | [qgroup lifecycle](models/trace-validated/qgroup/README.md) | CVE-2025-39759 emerges as a 22-step counterexample and is absent with the fix. Four reference traces replay (kernels 7.1-rc7 and 7.4-rc6). All 67 illegal mutants are rejected. Replaying a 7.4-rc6 trace exposed a regression, reproduced on that kernel: [findings](findings/2026-12-qgroup-stuck-rescan-flag.md). | passes |
+| [balance lifecycle](models/trace-validated/balance/README.md) | The race fixed by b19c98f237cd emerges as a 22-state counterexample and is absent with the fix. One reference trace replays (7.4-rc6, 1,516 events, all 46 actions). All 24 illegal mutants are rejected. The model and the trace show a resume deleting a paused balance on the current kernel: [findings](findings/2026-12-balance-resume-during-pause.md). | passes |
 
 The write-up of the method and of what it has and has not shown is
 [`reports/btrfs_trace_validation_report.md`](reports/btrfs_trace_validation_report.md).

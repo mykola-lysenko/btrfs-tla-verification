@@ -1,0 +1,134 @@
+#!/usr/bin/env bpftrace
+/*
+ * btrfs_balance.bt
+ *
+ * Kprobe trace of the btrfs balance lifecycle (start, pause, resume,
+ * cancel) for models/trace-validated/balance. Every event name is an
+ * observable action of BtrfsBalanceLifecycle.tla.
+ *
+ * Functions traced (fs/btrfs, 7.4-rc6):
+ *   btrfs_ioctl, cmd BTRFS_IOC_BALANCE_V2 only   the balance ioctl; its
+ *       handler btrfs_ioctl_balance is inlined into btrfs_ioctl
+ *   btrfs_balance                         volumes.c, called from ioctl.c
+ *   describe_balance_start_or_resume      volumes.c, static but not inlined;
+ *       it runs right after BALANCE_RUNNING is set, before the mutex drops
+ *   btrfs_exclop_balance                  fs.c, called from volumes.c and
+ *       ioctl.c; the op argument tells pause from resume
+ *   reset_balance_state                   volumes.c, static but not inlined
+ *   btrfs_pause_balance, btrfs_cancel_balance   volumes.c, called from
+ *       ioctl.c, disk-io.c and super.c
+ *
+ * The trace converter keeps only the task and the action name, so return
+ * values that select a branch of the model are part of the name
+ * (Balance_DoneCanceled, PauseBalance_DoneNotConn, ...).
+ *
+ * Every event carries "fs", the fs_info pointer; the converter replays one
+ * filesystem at a time. Entry probes read it from the arguments, return
+ * probes from a per-tid stash.
+ *
+ * Output: one JSON object per event on stdout.
+ */
+
+BEGIN {
+    printf("# btrfs_balance trace started.\n");
+}
+
+/* BTRFS_IOC_BALANCE_V2 = _IOWR(0x94, 32, struct btrfs_ioctl_balance_args) */
+kprobe:btrfs_ioctl {
+    if ((uint32)arg1 == 0xC4009420) {
+        @ioc[tid] = 1;
+        @fs[tid] = (uint64)((struct file *)arg0)->f_inode->i_sb->s_fs_info;
+        printf("{\"ts\":%llu,\"tid\":%d,\"comm\":\"%s\",\"fs\":%llu,\"action\":\"BalanceIoctl_Enter\"}\n",
+            nsecs, tid, comm, @fs[tid]);
+    }
+}
+kretprobe:btrfs_ioctl {
+    if (@ioc[tid]) {
+        printf("{\"ts\":%llu,\"tid\":%d,\"comm\":\"%s\",\"fs\":%llu,\"action\":\"BalanceIoctl_Done\",\"ret\":%d}\n",
+            nsecs, tid, comm, @fs[tid], (int32)retval);
+        delete(@ioc[tid]);
+    }
+}
+
+kprobe:btrfs_balance {
+    @fs[tid] = (uint64)arg0;
+    printf("{\"ts\":%llu,\"tid\":%d,\"comm\":\"%s\",\"fs\":%llu,\"action\":\"Balance_Enter\"}\n",
+        nsecs, tid, comm, @fs[tid]);
+}
+kretprobe:btrfs_balance {
+    $ret = (int32)retval;
+    if ($ret == -125) {          /* -ECANCELED */
+        printf("{\"ts\":%llu,\"tid\":%d,\"comm\":\"%s\",\"fs\":%llu,\"action\":\"Balance_DoneCanceled\",\"ret\":%d}\n",
+            nsecs, tid, comm, @fs[tid], $ret);
+    } else if ($ret == -22) {    /* -EINVAL */
+        printf("{\"ts\":%llu,\"tid\":%d,\"comm\":\"%s\",\"fs\":%llu,\"action\":\"Balance_DoneEinval\",\"ret\":%d}\n",
+            nsecs, tid, comm, @fs[tid], $ret);
+    } else {
+        printf("{\"ts\":%llu,\"tid\":%d,\"comm\":\"%s\",\"fs\":%llu,\"action\":\"Balance_Done\",\"ret\":%d}\n",
+            nsecs, tid, comm, @fs[tid], $ret);
+    }
+}
+
+kprobe:describe_balance_start_or_resume {
+    printf("{\"ts\":%llu,\"tid\":%d,\"comm\":\"%s\",\"fs\":%llu,\"action\":\"BalanceRunning\"}\n",
+        nsecs, tid, comm, (uint64)arg0);
+}
+
+/* enum btrfs_exclusive_operation: 1 = BALANCE_PAUSED, 2 = BALANCE */
+kprobe:btrfs_exclop_balance {
+    if (arg1 == 1) {
+        printf("{\"ts\":%llu,\"tid\":%d,\"comm\":\"%s\",\"fs\":%llu,\"action\":\"ExclopBalance_Paused\"}\n",
+            nsecs, tid, comm, (uint64)arg0);
+    } else if (arg1 == 2) {
+        printf("{\"ts\":%llu,\"tid\":%d,\"comm\":\"%s\",\"fs\":%llu,\"action\":\"ExclopBalance_Resume\"}\n",
+            nsecs, tid, comm, (uint64)arg0);
+    }
+}
+
+kprobe:reset_balance_state {
+    @fs[tid] = (uint64)arg0;
+    printf("{\"ts\":%llu,\"tid\":%d,\"comm\":\"%s\",\"fs\":%llu,\"action\":\"ResetBalanceState_Enter\"}\n",
+        nsecs, tid, comm, @fs[tid]);
+}
+kretprobe:reset_balance_state {
+    printf("{\"ts\":%llu,\"tid\":%d,\"comm\":\"%s\",\"fs\":%llu,\"action\":\"ResetBalanceState_Done\"}\n",
+        nsecs, tid, comm, @fs[tid]);
+}
+
+kprobe:btrfs_pause_balance {
+    @fs[tid] = (uint64)arg0;
+    printf("{\"ts\":%llu,\"tid\":%d,\"comm\":\"%s\",\"fs\":%llu,\"action\":\"PauseBalance_Enter\"}\n",
+        nsecs, tid, comm, @fs[tid]);
+}
+kretprobe:btrfs_pause_balance {
+    $ret = (int32)retval;
+    if ($ret == -107) {          /* -ENOTCONN */
+        printf("{\"ts\":%llu,\"tid\":%d,\"comm\":\"%s\",\"fs\":%llu,\"action\":\"PauseBalance_DoneNotConn\",\"ret\":%d}\n",
+            nsecs, tid, comm, @fs[tid], $ret);
+    } else {
+        printf("{\"ts\":%llu,\"tid\":%d,\"comm\":\"%s\",\"fs\":%llu,\"action\":\"PauseBalance_Done\",\"ret\":%d}\n",
+            nsecs, tid, comm, @fs[tid], $ret);
+    }
+}
+
+kprobe:btrfs_cancel_balance {
+    @fs[tid] = (uint64)arg0;
+    printf("{\"ts\":%llu,\"tid\":%d,\"comm\":\"%s\",\"fs\":%llu,\"action\":\"CancelBalance_Enter\"}\n",
+        nsecs, tid, comm, @fs[tid]);
+}
+kretprobe:btrfs_cancel_balance {
+    $ret = (int32)retval;
+    if ($ret == -107) {          /* -ENOTCONN */
+        printf("{\"ts\":%llu,\"tid\":%d,\"comm\":\"%s\",\"fs\":%llu,\"action\":\"CancelBalance_DoneNotConn\",\"ret\":%d}\n",
+            nsecs, tid, comm, @fs[tid], $ret);
+    } else {
+        printf("{\"ts\":%llu,\"tid\":%d,\"comm\":\"%s\",\"fs\":%llu,\"action\":\"CancelBalance_Done\",\"ret\":%d}\n",
+            nsecs, tid, comm, @fs[tid], $ret);
+    }
+}
+
+END {
+    clear(@ioc);
+    clear(@fs);
+    printf("# btrfs_balance trace ended.\n");
+}
