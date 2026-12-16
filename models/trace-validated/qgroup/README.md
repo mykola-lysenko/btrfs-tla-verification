@@ -1,15 +1,20 @@
-# Trace-Validated Models
+# qgroup lifecycle
 
 A TLA+ model of the btrfs qgroup lifecycle that is **built from and checked
 against the running kernel**, not hand-asserted. This is the answer to "how
 do we make the formal models actually correspond to btrfs?"
 
-The models under `models/track-*` encode their bugs *by construction*
+The models under `legacy/models/track-*` encode their bugs *by construction*
 (`crash_uaf' = IF node_state = "Freed" THEN TRUE ...`), so TLC "finding" the
 bug is circular. This model is different: it encodes the kernel's real lock
 discipline and control flow, and the use-after-free **emerges** from the
 interleaving only when the fix is removed. The model's fidelity to the real
 kernel is then checked by replaying an actual bpftrace trace against it.
+
+The method, the directory layout and the gate that decides whether this
+subsystem is done are described in [`../README.md`](../README.md);
+`subsystem.json` here is what the gate checks. This file covers the qgroup
+model itself.
 
 ## The three artifacts
 
@@ -19,15 +24,13 @@ kernel is then checked by replaying an actual bpftrace trace against it.
 | `BtrfsQgroupLifecycle_{buggy,fixed}.cfg` | The same model with `FixFreeHoldsQgroupLock` FALSE/TRUE — the one line the CVE-2025-39759 fix changed. |
 | `BtrfsQgroupLifecycle_workerrace.cfg` | Reachability witness: the rescan worker is a second UAF victim (see below). |
 | `BtrfsQgroupLifecycle_stuckflag.cfg` | Regression witness: v7.4-rc1 leaves FLAG_RESCAN stuck after a disable-paused rescan (see "Kernel versions"). |
-| `BtrfsQgroupTrace.tla` + `validate-trace.sh` | Trace validation: replays a real kernel trace and checks it is an accepted behavior of the model. |
+| `BtrfsQgroupTrace.tla` + `../validate-trace.sh` | Trace validation: replays a real kernel trace and checks it is an accepted behavior of the model. |
 
 ## Part 1 — model checking (does the bug emerge?)
 
 ```bash
-DIR=models/trace-validated
-run() { bash qemu/box.sh -v ~/qemu-btrfs/tlc:/tlc:ro -v "$PWD/$DIR":/spec -w /spec -- \
-    java -cp /tlc/tla2tools.jar tlc2.TLC -metadir /tmp/tlc-states \
-    -workers 8 -config "$1" BtrfsQgroupLifecycle.tla; }
+run() { bash models/trace-validated/tlc.sh models/trace-validated/qgroup \
+            -config "$1" BtrfsQgroupLifecycle.tla; }
 
 run BtrfsQgroupLifecycle_buggy.cfg   # => Invariant NoUAF is violated (22-step counterexample)
 run BtrfsQgroupLifecycle_fixed.cfg   # => No error has been found
@@ -97,7 +100,7 @@ reproduces on a real kernel: see
 bash qemu/run-vm-trace.sh qgroup 60 kprobe
 
 # 2. replay it against the model
-bash models/trace-validated/validate-trace.sh \
+bash models/trace-validated/validate-trace.sh qgroup \
      workloads/results/qgroup_<TS>/trace.jsonl
 # => RESULT: TRACE ACCEPTED — all 1422 events are a behavior of BtrfsQgroupLifecycle
 ```
@@ -120,7 +123,7 @@ for.
 ### Mutation testing (is the model too permissive?)
 
 ```bash
-bash models/trace-validated/mutation-test.sh \
+bash models/trace-validated/mutation-test.sh qgroup \
      workloads/results/qgroup_<TS>/trace.jsonl
 ```
 
@@ -136,7 +139,7 @@ NOT generated — those are usually legal alternative interleavings.
 ### Transition coverage (which parts of the model does the trace vouch for?)
 
 ```bash
-COVERAGE=1 PROBES=1 bash models/trace-validated/validate-trace.sh <trace.jsonl>
+COVERAGE=1 PROBES=1 bash models/trace-validated/validate-trace.sh qgroup <trace.jsonl>
 ```
 
 `coverage_report.py` maps TLC's `-coverage` output back to the model's
@@ -149,12 +152,15 @@ the trace ever have a disable inside the wait while another task sat in the
 rescan commit window (the CVE setup), or the free loop running while anyone
 held a live iterator?
 
-For the 1422-event reference trace: **38/43 actions exercised** and **all
-24 mutants killed with both controls accepted**, but both witness probes
-report *never entered* — every one of the 89 disables sailed through the
-wait (`D_WaitBlocked` never fired), yet no rescan was concurrently in its
-commit window. So the trace validates the lock/flag protocol and the happy
-paths thoroughly, while the CVE-window interleaving itself rests on the
+For the three golden traces (`traces/golden/qgroup/`): the 7.1 workload
+trace exercises 42 of the model's 57 actions, the 7.4 one 44 and the
+xfstests btrfs/022 one 40; together they reach 56. The one they miss is
+`D_WaitBlocked`: every disable sailed through the wait, none found the
+worker mid-scan. All 24 mutants of each workload trace are killed with both
+controls accepted. Both witness probes report *never entered* on the 7.1
+workload trace: no rescan was in its commit window while a disable waited.
+So the traces validate the lock/flag protocol and the happy paths
+thoroughly, while the CVE-window interleaving itself rests on the
 model-checking part (Part 1) plus code reading.
 
 ### Part 4 — witnessing the window in a real kernel
@@ -271,19 +277,13 @@ Traces also carry an `"fs"` field now (the fs_info pointer): xfstests
 mounts several btrfs filesystems at once (TEST_DEV + scratch, and each
 re-mkfs is a fresh fs_info — one 36-test group run produced 51 quota-active
 incarnations); `trace_to_tla.py` splits on it and validates the
-quota-active group (`--fs` overrides, `TRACE_FS` env in validate-trace.sh).
+quota-active group (`--group` overrides, `TRACE_GROUP` env in validate-trace.sh).
 
 The result is a model that (a) reproduces the historical CVE as an emergent
 counterexample and (b) accepts every real 7.1-rc7 trace thrown at it so
 far: 1422 events of the hand-rolled workload, the xfstests btrfs/022 run,
 and all 51 quota-active filesystem incarnations of the full xfstests
 `-g qgroup` group run (unmount cycles, standalone waits, squota and all).
-
-## Requirements
-
-- the rootfs from `qemu/build-rootfs.sh` (has Java; see `qemu/README.md`)
-- `~/qemu-btrfs/tlc/tla2tools.jar` (TLC 2.19+):
-  `curl -L -o ~/qemu-btrfs/tlc/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar`
 
 ## Notes / limits
 

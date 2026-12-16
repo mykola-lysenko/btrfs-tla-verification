@@ -1,72 +1,81 @@
 #!/usr/bin/env bash
-# validate-trace.sh — check that a real qgroup kernel trace is an accepted
-# behavior of BtrfsQgroupLifecycle.tla.
+# validate-trace.sh — check that a real kernel trace is an accepted behavior
+# of a subsystem's model.
 #
 # Usage:
-#   bash validate-trace.sh <trace.jsonl> [max_events]
+#   bash validate-trace.sh <subsys> <trace.jsonl[.gz]> [max_events]
 #
-# COVERAGE=1 additionally prints a transition-coverage report (which model
-# actions the trace exercised) via coverage_report.py.
+# max_events replays only a prefix; use it to bisect a divergence (the
+# diagnostic's own event number is only a lower bound).
 #
-# Requires: the rootfs from qemu/build-rootfs.sh (has java; entered with
-#           qemu/box.sh), ~/qemu-btrfs/tlc/tla2tools.jar
+# Env:
+#   COVERAGE=1     print which model actions the trace exercised
+#   COVERAGE_JSON  also write that report as JSON to this file
+#   PROBES=1       run the subsystem's witness probes (<TraceSpec>_probe_*.cfg)
+#   DIAG=0         skip the diagnostic rerun after a divergence
+#   KERNEL=X.Y     kernel the trace came from (default: dmesg.txt beside it)
+#   TRACE_GROUP    replay this group (see trace_to_tla.py --group)
+#   TRACE_CFG      replay config (default: the manifest's trace_cfg)
+#   WORK_DIR       scratch dir, wiped first (default <repo>/.work/<subsys>/validate)
+#
+# Exit: 0 ACCEPTED, 1 DIVERGENCE, 2 error.
+#
+# Requires: the rootfs from qemu/build-rootfs.sh, ~/qemu-btrfs/tlc/tla2tools.jar
 set -euo pipefail
 
-TRACE="${1:?usage: validate-trace.sh <trace.jsonl> [max_events]}"
-MAX="${2:-0}"
+USAGE="usage: validate-trace.sh <subsys> <trace.jsonl[.gz]> [max_events]"
+SUBSYS="${1:?$USAGE}"
+TRACE="${2:?$USAGE}"
+MAX="${3:-0}"
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(dirname "$(dirname "$DIR")")"
-TLC_JAR="${TLC_JAR:-$HOME/qemu-btrfs/tlc/tla2tools.jar}"
-BOX="$REPO/qemu/box.sh"
+SDIR="$DIR/$SUBSYS"
+get() { python3 "$REPO/tracing/tracelib.py" get "$SUBSYS" "$1"; }
+MODEL="$(get model)"
+TSPEC="$(get trace_spec)"
+CFG="${TRACE_CFG:-$(get trace_cfg)}"
 
-# TRACE_FS selects one filesystem's event group (see trace_to_tla.py --fs);
-# REJECT_RESCAN=0|1 overrides the kernel-version detection (--reject-rescan)
-python3 "$REPO/tracing/trace_to_tla.py" "$TRACE" -o "$DIR" --max-events "$MAX" \
-        ${TRACE_FS:+--fs "$TRACE_FS"} ${REJECT_RESCAN:+--reject-rescan "$REJECT_RESCAN"}
+# The specs are copied to a scratch dir and replayed there, so nothing is
+# generated into the source tree.
+WORK="${WORK_DIR:-$REPO/.work/$SUBSYS/validate}"
+rm -rf "$WORK"; mkdir -p "$WORK"
+cp "$SDIR"/*.tla "$SDIR"/*.cfg "$WORK"/
+
+python3 "$REPO/tracing/trace_to_tla.py" "$SUBSYS" "$TRACE" -o "$WORK" --max-events "$MAX" \
+        ${TRACE_GROUP:+--group "$TRACE_GROUP"} ${KERNEL:+--kernel "$KERNEL"} || exit 2
 
 # -deadlock DISABLES TLC's deadlock check. Necessary: observable events can
-# be ambiguous (WaitRescanCompletion_Enter is both the rescan-wait ioctl and
-# close_ctree), so replay forks branches and the wrong branch dies in a
-# sink state. The verdict rests solely on TraceNotDone: violated => some
+# be ambiguous (in qgroup, WaitRescanCompletion_Enter is both the rescan-wait
+# ioctl and close_ctree), so replay forks branches and the wrong branch dies
+# in a sink state. The verdict rests solely on TraceNotDone: violated => some
 # branch consumed the whole trace (ACCEPTED); TLC finishing with no error
 # => every branch got stuck (DIVERGENCE).
-run_tlc() {  # $1 = extra TLC args, $2 = log file
-    bash "$BOX" \
-        -v "$(dirname "$TLC_JAR")":/tlc:ro \
-        -v "$DIR":/spec -w /spec -- \
-        java -XX:+UseParallelGC -Xss512m -cp /tlc/tla2tools.jar tlc2.TLC -metadir /tmp/tlc-states \
-             -workers "$(nproc)" $1 \
-             -config "${TRACE_CFG:-BtrfsQgroupTrace.cfg}" BtrfsQgroupTrace.tla > "$2" 2>&1 || true
+run_tlc() {  # $1 = log file, $2 = config, rest = extra TLC args
+    local log="$1" cfg="$2"; shift 2
+    bash "$DIR/tlc.sh" "$WORK" "$@" -config "$cfg" "$TSPEC.tla" > "$log" 2>&1 || true
 }
-LOG="$DIR/last-validate.log"
-run_tlc "-deadlock -coverage 1" "$LOG"
+LOG="$WORK/validate.log"
+run_tlc "$LOG" "$CFG" -deadlock -coverage 1
 
-grep -E 'states generated|distinct states' "$LOG" | head -2
-NEVENTS=$(python3 - "$DIR/BtrfsQgroupTraceData.tla" <<'PY'
-import re, sys
-print(len(re.findall(r'action \|->', open(sys.argv[1]).read())))
-PY
-)
+grep -E 'states generated|distinct states' "$LOG" | head -2 || true
+NEVENTS=$(grep -c 'action |->' "$WORK/${TSPEC}Data.tla" || true)
 
 if grep -q "Invariant TraceNotDone is violated" "$LOG"; then
     # The whole trace was replayed (idx advanced past the last event).
-    echo "RESULT: TRACE ACCEPTED — all $NEVENTS events are a behavior of BtrfsQgroupLifecycle"
-    if [ "${COVERAGE:-0}" = "1" ]; then
+    echo "RESULT: TRACE ACCEPTED — all $NEVENTS events are a behavior of $MODEL"
+    if [ "${COVERAGE:-0}" = "1" ] || [ -n "${COVERAGE_JSON:-}" ]; then
         echo
-        python3 "$DIR/coverage_report.py" "$LOG"
+        python3 "$DIR/coverage_report.py" "$SUBSYS" "$LOG" \
+                --tracedata "$WORK/${TSPEC}Data.tla" ${COVERAGE_JSON:+--json "$COVERAGE_JSON"}
     fi
     if [ "${PROBES:-0}" = "1" ]; then
         echo
-        echo "== Witness probes (did the trace enter the CVE-relevant windows?) =="
-        for cfg in "$DIR"/BtrfsQgroupTrace_probe_*.cfg; do
-            name="$(basename "$cfg" .cfg)"; name="${name#BtrfsQgroupTrace_probe_}"
-            PLOG="$DIR/last-probe-$name.log"
-            bash "$BOX" \
-                -v "$(dirname "$TLC_JAR")":/tlc:ro \
-                -v "$DIR":/spec -w /spec -- \
-                java -XX:+UseParallelGC -Xss512m -cp /tlc/tla2tools.jar tlc2.TLC -metadir /tmp/tlc-states \
-                     -workers "$(nproc)" -deadlock \
-                     -config "$(basename "$cfg")" BtrfsQgroupTrace.tla > "$PLOG" 2>&1 || true
+        echo "== Witness probes (did the trace enter these windows?) =="
+        for cfg in "$WORK/${TSPEC}"_probe_*.cfg; do
+            [ -e "$cfg" ] || continue
+            name="$(basename "$cfg" .cfg)"; name="${name#"${TSPEC}"_probe_}"
+            PLOG="$WORK/probe-$name.log"
+            run_tlc "$PLOG" "$(basename "$cfg")" -deadlock
             if grep -qE "Invariant No\w+ is violated" "$PLOG"; then
                 echo "  $name: ENTERED — the trace is consistent with reaching this window"
             elif grep -q "Invariant TraceNotDone is violated" "$PLOG"; then
@@ -83,10 +92,10 @@ elif grep -q "No error has been found" "$LOG"; then
     if [ "${DIAG:-1}" = "1" ]; then
         # Diagnostic rerun WITH deadlock checking: dumps one stuck branch.
         # Its idx is a lower bound — an ambiguity branch may die earlier
-        # than the deepest (true) divergence point.
-        run_tlc "" "$DIR/last-diverge.log"
-        REACHED=$(grep -oE '/\\ idx = [0-9]+' "$DIR/last-diverge.log" | tail -1 | grep -oE '[0-9]+')
-        echo "  one stuck branch at event ${REACHED:-?} (see $DIR/last-diverge.log; idx is a lower bound)"
+        # than the deepest (true) divergence point. Bisect with max_events.
+        run_tlc "$WORK/diverge.log" "$CFG"
+        REACHED=$(grep -oE '/\\ idx = [0-9]+' "$WORK/diverge.log" | tail -1 | grep -oE '[0-9]+' || true)
+        echo "  one stuck branch at event ${REACHED:-?} (see $WORK/diverge.log; idx is a lower bound)"
     fi
     exit 1
 else
